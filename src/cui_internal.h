@@ -938,6 +938,7 @@ typedef struct {
     const char *const *kw; const char *const *types; const char *line_comment, *line_comment2;
     bool block_comments, hash_preproc, backtick, no_caps_types, plain;
     bool fold_case;                    /* keywords, types and constants match in any case (SQL) */
+    bool markup;                       /* HTML / XML tags, attributes and comments */
     const char *const *consts;         /* more words colored as constants, or NULL */
 } cui__lang;
 typedef struct { int start, len; uint8_t kind; } cui__tok;

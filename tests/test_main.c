@@ -15137,6 +15137,140 @@ static void test_click_on_press(void) {
     cui_destroy(ui);
 }
 
+typedef struct {
+    char html[8192];
+    size_t cap;
+    bool read_only;
+    bool no_toolbar;
+    bool show_source;
+    cui_rich_editor_result r;
+} rt_test_ctx;
+
+static void build_rt_test(cui_ctx *ui, void *u) {
+    rt_test_ctx *c = u;
+    cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 12) {
+        c->r = cui_rich_editor(ui, "rt", c->html, c->cap ? c->cap : sizeof c->html,
+                               .height = 320, .read_only = c->read_only,
+                               .no_toolbar = c->no_toolbar, .show_source = c->show_source,
+                               .placeholder = "Type here...");
+    }
+}
+
+static void test_rich_editor(void) {
+    printf("rich editor: HTML parse/serialize, typing, formatting, blocks, undo, capacity, source mode, edge HTML\n");
+    cui_ctx *ui = new_ctx();
+    static rt_test_ctx c;
+    memset(&c, 0, sizeof c);
+    run(ui, build_rt_test, &c, 3);
+    cui_rect er = rect_of(ui, cui_make_id(ui, "rt"));
+    CHECK_NEAR(er.h, 320, 0.5);
+    CHECK(!c.r.focused && c.r.block_count == 1 && c.r.word_count == 0 && c.r.char_count == 0 && c.r.html_length == 0);
+
+    /* click editor body to focus and type */
+    click_at(ui, build_rt_test, &c, er.x + 80, er.y + 100);
+    CHECK(c.r.focused && cui_wants_keyboard(ui));
+    type(ui, build_rt_test, &c, "Hello world");
+    CHECK(c.r.changed && strcmp(c.html, "<p>Hello world</p>") == 0);
+    CHECK(c.r.word_count == 2 && c.r.char_count == 11 && c.r.block_count == 1);
+
+    /* select all + bold + italic + underline */
+    key(ui, build_rt_test, &c, CUI_KEY_A, CUI_MOD_PRIMARY);
+    key(ui, build_rt_test, &c, CUI_KEY_B, CUI_MOD_PRIMARY);
+    CHECK(strcmp(c.html, "<p><strong>Hello world</strong></p>") == 0);
+    key(ui, build_rt_test, &c, CUI_KEY_I, CUI_MOD_PRIMARY);
+    CHECK(strcmp(c.html, "<p><strong><em>Hello world</em></strong></p>") == 0);
+    key(ui, build_rt_test, &c, CUI_KEY_U, CUI_MOD_PRIMARY);
+    CHECK(strcmp(c.html, "<p><strong><em><u>Hello world</u></em></strong></p>") == 0);
+    /* toggle bold off again */
+    key(ui, build_rt_test, &c, CUI_KEY_B, CUI_MOD_PRIMARY);
+    CHECK(strcmp(c.html, "<p><em><u>Hello world</u></em></p>") == 0);
+
+    /* undo & redo */
+    key(ui, build_rt_test, &c, CUI_KEY_Z, CUI_MOD_PRIMARY);
+    CHECK(strcmp(c.html, "<p><strong><em><u>Hello world</u></em></strong></p>") == 0);
+    key(ui, build_rt_test, &c, CUI_KEY_Y, CUI_MOD_PRIMARY);
+    CHECK(strcmp(c.html, "<p><em><u>Hello world</u></em></p>") == 0);
+
+    /* Shift+Enter inserts <br>, Enter splits paragraph, Backspace merges back */
+    key(ui, build_rt_test, &c, CUI_KEY_END, CUI_MOD_PRIMARY);
+    key(ui, build_rt_test, &c, CUI_KEY_ENTER, CUI_MOD_SHIFT);
+    type(ui, build_rt_test, &c, "Line2");
+    CHECK(strstr(c.html, "<br>") != NULL && strstr(c.html, "Line2") != NULL);
+    key(ui, build_rt_test, &c, CUI_KEY_ENTER, 0);
+    type(ui, build_rt_test, &c, "Para2");
+    CHECK(c.r.block_count == 2 && strstr(c.html, "<p>Para2</p>") != NULL);
+    key(ui, build_rt_test, &c, CUI_KEY_HOME, 0);
+    key(ui, build_rt_test, &c, CUI_KEY_BACKSPACE, 0);
+    CHECK(c.r.block_count == 1 && strstr(c.html, "Line2") != NULL && strstr(c.html, "Para2") != NULL && strstr(c.html, "<p>Para2") == NULL);
+
+    /* external HTML parsing & round-trip */
+    snprintf(c.html, sizeof c.html,
+             "<h1>Title &amp; More</h1>\n"
+             "<p style=\"text-align: center\">Click <a href=\"https://example.com\">here</a> &mdash; <code>ok</code></p>\n"
+             "<ul><li>One</li><li>Two</li></ul>\n"
+             "<blockquote>Quote</blockquote>\n"
+             "<pre><code>a &lt; b</code></pre>\n"
+             "<hr>");
+    run(ui, build_rt_test, &c, 3);
+    CHECK(c.r.block_count == 7);
+    key(ui, build_rt_test, &c, CUI_KEY_HOME, CUI_MOD_PRIMARY);
+    type(ui, build_rt_test, &c, "X");
+    CHECK(strstr(c.html, "<h1>XTitle &amp; More</h1>") != NULL);
+    CHECK(strstr(c.html, "style=\"text-align: center\"") != NULL);
+    CHECK(strstr(c.html, "<a href=\"https://example.com\">here</a>") != NULL);
+    CHECK(strstr(c.html, "<ul>") != NULL && strstr(c.html, "<li>One</li>") != NULL);
+    CHECK(strstr(c.html, "<blockquote>Quote</blockquote>") != NULL);
+    CHECK(strstr(c.html, "<pre><code>a &lt; b</code></pre>") != NULL);
+    CHECK(strstr(c.html, "<hr>") != NULL);
+
+    /* capacity refusal keeps buffer valid and intact */
+    snprintf(c.html, sizeof c.html, "<p>Short</p>");
+    c.cap = 13;   /* 12 bytes + NUL: any additional char exceeds capacity */
+    run(ui, build_rt_test, &c, 2);
+    key(ui, build_rt_test, &c, CUI_KEY_END, CUI_MOD_PRIMARY);
+    type(ui, build_rt_test, &c, "!");
+    CHECK(c.r.refused && strcmp(c.html, "<p>Short</p>") == 0);
+    c.cap = sizeof c.html;
+
+    /* read-only blocks typing */
+    c.read_only = true;
+    run(ui, build_rt_test, &c, 2);
+    type(ui, build_rt_test, &c, "nope");
+    CHECK(strcmp(c.html, "<p>Short</p>") == 0 && !c.r.changed);
+    c.read_only = false;
+
+    /* source mode renders with HTML syntax highlighting */
+    cui_destroy(ui);
+    ui = new_ctx();
+    memset(&c, 0, sizeof c);
+    c.show_source = true;
+    snprintf(c.html, sizeof c.html, "<!-- comment -->\n<p class=\"x\">Hello &amp; world</p>");
+    run(ui, build_rt_test, &c, 3);
+    CHECK(c.r.source_mode);
+
+    /* malformed & edge-case HTML must never crash */
+    c.show_source = false;
+    cui_destroy(ui);
+    ui = new_ctx();
+    static const char *const edge_html[] = {
+        "", "   \n\t  ", "plain text without tags",
+        "<h1>unclosed <strong><em><u><s><code><a href=\"x\">nested",
+        "</div></p></li></ul></ol></blockquote></pre>",
+        "<script>alert(1)</script><style>body{color:red}</style><p>Safe</p>",
+        "<!-- unclosed comment", "<!DOCTYPE html><html><head><title>T</title></head><body><p>Body</p></body></html>",
+        "<span style=\"color: #f0a; font-weight: bold; font-style: italic; text-decoration: underline line-through\">Styled</span>",
+        "<p>&amp; &lt; &gt; &quot; &#39; &#65; &#x1F600; &unknown; &;</p>",
+        "<hr><hr><p></p><ul><li></li></ul><ol><li>1</li></ol>",
+        "\xff\xfe<p>bad \xc3 utf8</p>",
+    };
+    for (int k = 0; k < (int)(sizeof edge_html / sizeof edge_html[0]); k++) {
+        snprintf(c.html, sizeof c.html, "%s", edge_html[k]);
+        run(ui, build_rt_test, &c, 2);
+        CHECK(c.r.block_count >= 1);
+    }
+    cui_destroy(ui);
+}
+
 /** Share one software renderer across the test contexts and return a failing
  * exit status to CTest if any check in the suite fails. */
 int main(void) {
@@ -15259,6 +15393,7 @@ int main(void) {
     test_markdown();
     test_code_editor();
     test_code_editor_indented_text();
+    test_rich_editor();
     test_diff();
     test_dials();
     test_candles();

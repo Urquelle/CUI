@@ -57,7 +57,9 @@ static const char *const const_sql[] = { "null", "true", "false", NULL };
 static const char *const none[] = { NULL };
 
 cui__lang cui__lang_for(const char *lang) {
-    cui__lang l = { none, none, NULL, NULL, false, false, false, false };
+    cui__lang l;
+    memset(&l, 0, sizeof l);
+    l.kw = none; l.types = none;
     if (!lang) return l;
     if (!strcmp(lang, "c") || !strcmp(lang, "cpp") || !strcmp(lang, "c++") || !strcmp(lang, "h")) {
         l.kw = kw_c; l.types = ty_c; l.line_comment = "//"; l.block_comments = true; l.hash_preproc = true;
@@ -74,6 +76,8 @@ cui__lang cui__lang_for(const char *lang) {
     } else if (!strcmp(lang, "sql")) {
         l.kw = kw_sql; l.types = ty_sql; l.consts = const_sql; l.line_comment = "--"; l.block_comments = true;
         l.no_caps_types = true; l.fold_case = true;
+    } else if (!strcmp(lang, "html") || !strcmp(lang, "xml")) {
+        l.markup = true;
     } else if (!strcmp(lang, "text") || !strcmp(lang, "plain")) {
         l.plain = true;
     }
@@ -103,6 +107,62 @@ int cui__tokenize(const cui__lang *L, bool json, const char *s, int n, bool *in_
     int count = 0, i = 0;
 #define EMIT(st, ln, k) do { if (count < cap) { out[count].start = (st); out[count].len = (ln); out[count].kind = (uint8_t)(k); count++; } } while (0)
     if (L->plain) { if (n > 0) EMIT(0, n, TK_TEXT); return count; }
+    if (L->markup) {
+        while (i < n) {
+            if (*in_block) {
+                int st = i;
+                while (i < n && !(s[i] == '-' && i + 2 < n && s[i + 1] == '-' && s[i + 2] == '>')) i++;
+                if (i < n) { i += 3; *in_block = false; }
+                EMIT(st, i - st, TK_COMMENT);
+                continue;
+            }
+            if (s[i] == '<') {
+                if (i + 3 < n && s[i + 1] == '!' && s[i + 2] == '-' && s[i + 3] == '-') {
+                    *in_block = true;
+                    continue;
+                }
+                int st = i++;
+                if (i < n && (s[i] == '/' || s[i] == '!' || s[i] == '?')) i++;
+                EMIT(st, i - st, TK_PUNCT);
+                int tn = i;
+                while (i < n && (cui__ident_char(s[i]) || s[i] == '-' || s[i] == ':')) i++;
+                if (i > tn) EMIT(tn, i - tn, TK_KEYWORD);
+                while (i < n && s[i] != '>') {
+                    if (s[i] == ' ' || s[i] == '\t') {
+                        int ws = i;
+                        while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
+                        EMIT(ws, i - ws, TK_TEXT);
+                    } else if (s[i] == '"' || s[i] == '\'') {
+                        char q = s[i];
+                        int qs = i++;
+                        while (i < n && s[i] != q) i++;
+                        if (i < n) i++;
+                        EMIT(qs, i - qs, TK_STRING);
+                    } else if (cui__ident_start(s[i])) {
+                        int as = i;
+                        while (i < n && (cui__ident_char(s[i]) || s[i] == '-' || s[i] == ':')) i++;
+                        EMIT(as, i - as, TK_TYPE);
+                    } else {
+                        EMIT(i, 1, TK_PUNCT);
+                        i++;
+                    }
+                }
+                if (i < n && s[i] == '>') { EMIT(i, 1, TK_PUNCT); i++; }
+                continue;
+            }
+            if (s[i] == '&') {
+                int es = i++;
+                while (i < n && i - es < 12 && s[i] != ';' && s[i] != '<' && s[i] != ' ' && s[i] != '\t') i++;
+                if (i < n && s[i] == ';') { i++; EMIT(es, i - es, TK_CONST); continue; }
+                EMIT(es, i - es, TK_TEXT);
+                continue;
+            }
+            int st = i;
+            while (i < n && s[i] != '<' && s[i] != '&') i++;
+            EMIT(st, i - st, TK_TEXT);
+        }
+        return count;
+    }
     while (i < n) {
         if (*in_block) {
             int st = i;
