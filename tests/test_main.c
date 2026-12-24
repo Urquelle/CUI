@@ -15425,6 +15425,20 @@ static void test_rich_editor(void) {
         type(ui, build_rt_test, &c, "!");
         CHECK(strstr(c.html, "<strong>") == NULL);
     }
+    /* overflowed inline opens match by tag name: </u> pops <u> instead of consuming <s>'s overflow */
+    {
+        char deep_u[1024];
+        snprintf(deep_u, sizeof deep_u, "<b><i>");
+        for (int k = 0; k < 62; k++) strcat(deep_u, "<u>");
+        strcat(deep_u, "<s>");
+        for (int k = 0; k < 62; k++) strcat(deep_u, "</u>");
+        strcat(deep_u, "</s>Y</i>Z");
+        snprintf(c.html, sizeof c.html, "<p>%s</p>", deep_u);
+        run(ui, build_rt_test, &c, 2);
+        key(ui, build_rt_test, &c, CUI_KEY_END, CUI_MOD_PRIMARY);
+        type(ui, build_rt_test, &c, "!");
+        CHECK(strstr(c.html, "<u>") == NULL && strstr(c.html, "<strong><em>Y</em></strong>") != NULL);
+    }
 
     /* Ctrl+K link popover works with no_toolbar, reports focused=true, retargets existing link, and respects read_only/external replace */
     cui_destroy(ui);
@@ -15448,6 +15462,18 @@ static void test_rich_editor(void) {
     run(ui, build_rt_test, &c, 2);
     type(ui, build_rt_test, &c, "https://example.org");
     key(ui, build_rt_test, &c, CUI_KEY_ENTER, 0);
+    CHECK(strcmp(c.html, "<p><a href=\"https://example.org\">Click here</a></p>") == 0);
+    /* capacity refusal after retargeting preserves active_mark.link via URL remapping */
+    type(ui, build_rt_test, &c, "X");
+    CHECK(strcmp(c.html, "<p><a href=\"https://example.org\">CXlick here</a></p>") == 0);
+    c.cap = strlen(c.html) + 1; /* next char overflows */
+    type(ui, build_rt_test, &c, "Z");
+    CHECK(c.r.refused && strcmp(c.html, "<p><a href=\"https://example.org\">CXlick here</a></p>") == 0);
+    c.cap = sizeof c.html;
+    type(ui, build_rt_test, &c, "Y");
+    CHECK(strcmp(c.html, "<p><a href=\"https://example.org\">CXYlick here</a></p>") == 0);
+    key(ui, build_rt_test, &c, CUI_KEY_BACKSPACE, 0);
+    key(ui, build_rt_test, &c, CUI_KEY_BACKSPACE, 0);
     CHECK(strcmp(c.html, "<p><a href=\"https://example.org\">Click here</a></p>") == 0);
     /* read-only transition closes already-open link popover and blocks commit */
     key(ui, build_rt_test, &c, CUI_KEY_K, CUI_MOD_PRIMARY);
@@ -15527,11 +15553,25 @@ static void test_rich_editor(void) {
         CHECK(code_has("html", "<item\n  name=\"val\">", sc));
         CHECK(code_has("html", "<a title=\"line1\nline2\">", sc));
         CHECK(!code_has("html", "<!-- a\n<p> -->", kw));
+        /* plain '<' before whitespace must not enter tag state across lines */
+        CHECK(code_has("html", "a < b\nit's text\n<p>tail</p>", kw));
+        CHECK(!code_has("html", "a < b\nit's text\n<p>tail</p>", sc));
         /* leading space before visible text must not hide "Hello" in cui_code_block */
         cui_ctx *cb1 = new_ctx(), *cb2 = new_ctx();
         const char *h1 = "<p> </p>", *h2 = "<p> Hello</p>";
         cui_begin_frame(cb1, 0.016f); cui_code_block(cb1, "c1", h1, .lang = "html", .no_header = true); cui_end_frame(cb1);
         cui_begin_frame(cb2, 0.016f); cui_code_block(cb2, "c2", h2, .lang = "html", .no_header = true); cui_end_frame(cb2);
+        CHECK(cui_get_draw_data(cb2)->vertex_count > cui_get_draw_data(cb1)->vertex_count);
+        cui_destroy(cb1); cui_destroy(cb2);
+        /* lines with >256 tokens must still render their trailing text */
+        char long1[1024], long2[1200];
+        long1[0] = 0;
+        for (int k = 0; k < 135; k++) strcat(long1, "w ");
+        snprintf(long2, sizeof long2, "%sTAILWORD", long1);
+        cb1 = new_ctx(); cb2 = new_ctx();
+        cui_set_viewport(cb1, 4000, 300, 1); cui_set_viewport(cb2, 4000, 300, 1);
+        cui_begin_frame(cb1, 0.016f); cui_code_block(cb1, "l1", long1, .lang = "html", .no_header = true); cui_end_frame(cb1);
+        cui_begin_frame(cb2, 0.016f); cui_code_block(cb2, "l2", long2, .lang = "html", .no_header = true); cui_end_frame(cb2);
         CHECK(cui_get_draw_data(cb2)->vertex_count > cui_get_draw_data(cb1)->vertex_count);
         cui_destroy(cb1); cui_destroy(cb2);
     }

@@ -164,6 +164,11 @@ int cui__tokenize_ex(const cui__lang *L, bool json, const char *s, int n, int *s
                     EMIT(st, i - st, TK_COMMENT);
                     continue;
                 }
+                if (!cui__markup_tag_open(s, n, i)) {
+                    EMIT(i, 1, TK_TEXT);
+                    i++;
+                    continue;
+                }
                 int st = i++;
                 if (i < n && (s[i] == '/' || s[i] == '!' || s[i] == '?')) i++;
                 EMIT(st, i - st, TK_PUNCT);
@@ -299,6 +304,10 @@ float cui__draw_code_line(cui_ctx *ui, const char *lang, const char *s, int n, b
         x += cui__text_width(ui, CUI_FONT_MONO, size, s + tk[t].start, tk[t].len, true);
         pos = tk[t].start + tk[t].len;
     }
+    if (pos < n && x <= max_x) {
+        cui__draw_text_line(ui, CUI_FONT_MONO, size, x, y, colors[TK_TEXT], s + pos, n - pos, true);
+        x += cui__text_width(ui, CUI_FONT_MONO, size, s + pos, n - pos, true);
+    }
     return x;
 }
 
@@ -337,16 +346,34 @@ static void cui__paint_code(cui_ctx *ui, cui_node *n, void *data) {
             float w = cui__text_width(ui, CUI_FONT_MONO, p->size, ln, -1, true);
             cui__draw_text_line(ui, CUI_FONT_MONO, p->size, r.x + p->pad + p->gutter - 16 - w, ty, p->gutter_c, ln, -1, true);
         }
-        int nt = cui__tokenize_ex(&p->lang, p->json, p->code + i, e - i, &lex_state, toks, 256);
+        int line_len = e - i;
+        int nt = cui__tokenize_ex(&p->lang, p->json, p->code + i, line_len, &lex_state, toks, 256);
         float x = x0;
+        int drawn_end = 0;
         for (int k = 0; k < nt; k++) {
             const char *s = p->code + i + toks[k].start;
             int len = toks[k].len;
+            drawn_end = toks[k].start + len;
             /* tabs become four spaces */
             if (len > 0 && s[0] == '\t') { x += cui__text_width(ui, CUI_FONT_MONO, p->size, "    ", 4, true) * (float)len; continue; }
             if (toks[k].kind != TK_TEXT || s[0] != ' ')
                 cui__draw_text_line(ui, CUI_FONT_MONO, p->size, x, ty, p->colors[toks[k].kind], s, len, true);
             x += cui__text_width(ui, CUI_FONT_MONO, p->size, s, len, true);
+        }
+        /* render any remaining tail past the 256-token buffer so long lines stay visible */
+        if (drawn_end < line_len) {
+            int pos = drawn_end;
+            while (pos < line_len) {
+                if (p->code[i + pos] == '\t') {
+                    x += cui__text_width(ui, CUI_FONT_MONO, p->size, "    ", 4, true);
+                    pos++;
+                    continue;
+                }
+                int st = pos;
+                while (pos < line_len && p->code[i + pos] != '\t') pos++;
+                cui__draw_text_line(ui, CUI_FONT_MONO, p->size, x, ty, p->colors[TK_TEXT], p->code + i + st, pos - st, true);
+                x += cui__text_width(ui, CUI_FONT_MONO, p->size, p->code + i + st, pos - st, true);
+            }
         }
         y += p->lh;
         line++;

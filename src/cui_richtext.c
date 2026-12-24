@@ -500,6 +500,16 @@ typedef struct {
     rt_mark saved;
 } rt_mark_frame;
 
+static int rt_inline_tag_id(const char *tname, int tlen) {
+    static const char *const names[11] = {
+        "strong", "b", "em", "i", "u", "s", "del", "strike", "code", "a", "span"
+    };
+    for (int k = 0; k < 11; k++) {
+        if (rt_ieq(tname, tlen, names[k])) return k;
+    }
+    return -1;
+}
+
 static void rt_parse_html(cui_ctx *ui, rt_doc *d, const char *html, int n) {
     rt_doc_clear(ui, d);
     if (!html || n <= 0) {
@@ -509,7 +519,8 @@ static void rt_parse_html(cui_ctx *ui, rt_doc *d, const char *html, int n) {
     rt_mark cur = rt_mark_default();
     rt_mark_frame mstack[64];
     int mdepth = 0;
-    int m_over = 0;
+    int m_over[11] = { 0 };
+    int m_over_total = 0;
     uint8_t list_stack[16];
     int list_depth = 0;
     int list_over = 0;
@@ -652,15 +663,10 @@ static void rt_parse_html(cui_ctx *ui, rt_doc *d, const char *html, int n) {
             }
 
             /* inline formatting tags */
-            bool is_inline = rt_ieq(tname, tlen, "strong") || rt_ieq(tname, tlen, "b") ||
-                             rt_ieq(tname, tlen, "em") || rt_ieq(tname, tlen, "i") ||
-                             rt_ieq(tname, tlen, "u") || rt_ieq(tname, tlen, "s") ||
-                             rt_ieq(tname, tlen, "del") || rt_ieq(tname, tlen, "strike") ||
-                             rt_ieq(tname, tlen, "code") || rt_ieq(tname, tlen, "a") ||
-                             rt_ieq(tname, tlen, "span");
-            if (is_inline) {
+            int itag = rt_inline_tag_id(tname, tlen);
+            if (itag >= 0) {
                 if (!closing && !self_close) {
-                    if (mdepth < 64 && m_over == 0) {
+                    if (mdepth < 64 && m_over_total == 0) {
                         rt_mark_frame *fr = &mstack[mdepth++];
                         int cl = CUI_MIN(tlen, 15);
                         memcpy(fr->tag, tname, (size_t)cl);
@@ -687,11 +693,13 @@ static void rt_parse_html(cui_ctx *ui, rt_doc *d, const char *html, int n) {
                             if (rt_find_attr(attrs, alen, "style", &tv, &tl)) rt_parse_style_attr(tv, tl, &cur, NULL, span_has_tone);
                         }
                     } else {
-                        m_over++;
+                        m_over[itag]++;
+                        m_over_total++;
                     }
                 } else if (closing) {
-                    if (m_over > 0) {
-                        m_over--;
+                    if (m_over[itag] > 0) {
+                        m_over[itag]--;
+                        m_over_total--;
                     } else {
                         for (int k = mdepth - 1; k >= 0; k--) {
                             if (rt_ieq(tname, tlen, mstack[k].tag)) {
@@ -2243,6 +2251,7 @@ typedef struct {
     rt_pos edit_caret, edit_anchor;
     rt_mark edit_active_mark;
     bool edit_has_active_mark;
+    const char *edit_link_url;
 } rt_frame;
 
 static const rt_block *rt_cur_block(const rt_state *st) {
@@ -2255,6 +2264,11 @@ static void rt_begin_edit(rt_frame *F, int kind) {
     F->edit_anchor = F->st->anchor;
     F->edit_active_mark = F->st->active_mark;
     F->edit_has_active_mark = F->st->has_active_mark;
+    F->edit_link_url = NULL;
+    if (F->edit_has_active_mark && F->edit_active_mark.link >= 0 &&
+        F->edit_active_mark.link < F->st->doc.link_count) {
+        F->edit_link_url = cui__frame_strdup(F->ui, F->st->doc.links[F->edit_active_mark.link], -1);
+    }
 }
 
 static bool rt_commit(rt_frame *F) {
@@ -2267,6 +2281,11 @@ static bool rt_commit(rt_frame *F) {
         F->st->caret = rt_pos_clamp(&F->st->doc, F->edit_caret);
         F->st->anchor = rt_pos_clamp(&F->st->doc, F->edit_anchor);
         F->st->active_mark = F->edit_active_mark;
+        if (F->edit_has_active_mark && F->st->active_mark.link >= 0) {
+            F->st->active_mark.link = F->edit_link_url
+                ? rt_doc_intern_link(F->ui, &F->st->doc, F->edit_link_url, (int)strlen(F->edit_link_url))
+                : -1;
+        }
         F->st->has_active_mark = F->edit_has_active_mark;
         F->res->refused = true;
         return false;

@@ -107,7 +107,6 @@ static void frame(cui_ctx *ui, void *user) {
         memset(&src_res, 0, sizeof src_res);
         char doc_id[32], src_id[32];
         snprintf(doc_id, sizeof doc_id, "doc_%u", a->doc_epoch);
-        snprintf(src_id, sizeof src_id, "live_html_%u", a->src_epoch);
 
         cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 16, .gap = 10) {
             if (a->split_html) {
@@ -118,6 +117,10 @@ static void frame(cui_ctx *ui, void *user) {
                                               .no_source_toggle = true,
                                               .placeholder = "Start writing formatted HTML...");
                     }
+                    if (res.changed && a->src_dirty) {
+                        a->src_epoch++;
+                        a->src_dirty = false;
+                    }
                     cui_split_next(ui);
                     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad_left = 8, .gap = 6) {
                         cui_row(ui, .width = CUI_FILL, .align = CUI_ALIGN_CENTER) {
@@ -126,6 +129,7 @@ static void frame(cui_ctx *ui, void *user) {
                             cui_spacer(ui);
                             cui_badge(ui, "Two-way sync", .tone = CUI_TONE_INFO);
                         }
+                        snprintf(src_id, sizeof src_id, "live_html_%u", a->src_epoch);
                         src_res = cui_code_editor(ui, src_id, a->html, sizeof a->html,
                                                   .lang = "html", .height = -1, .read_only = a->read_only,
                                                   .placeholder = "<p>HTML source...</p>");
@@ -136,14 +140,14 @@ static void frame(cui_ctx *ui, void *user) {
                                       .height = -1, .read_only = a->read_only,
                                       .autofocus = true,
                                       .placeholder = "Start writing formatted HTML...");
+                if (res.changed && a->src_dirty) {
+                    a->src_epoch++;
+                    a->src_dirty = false;
+                }
             }
         }
 
         if (src_res.changed) a->src_dirty = true;
-        if (res.changed && a->src_dirty) {
-            a->src_epoch++;
-            a->src_dirty = false;
-        }
 
         if (res.clicked_link) {
             char msg[320];

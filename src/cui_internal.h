@@ -944,6 +944,17 @@ typedef struct {
 typedef struct { int start, len; uint8_t kind; } cui__tok;
 #define CUI__TK_COUNT 10   /* token kinds; colors from cui__syntax_colors */
 cui__lang cui__lang_for(const char *lang);
+/* Whether s[i] begins a markup tag (<name, </name, <!name, <![, <?name) rather than a plain '<'. */
+static inline bool cui__markup_tag_open(const char *s, int n, int i) {
+    if (i + 1 >= n || s[i] != '<') return false;
+    unsigned char c = (unsigned char)s[i + 1];
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80) return true;
+    if ((c == '/' || c == '?' || c == '!') && i + 2 < n) {
+        unsigned char d = (unsigned char)s[i + 2];
+        if ((d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z') || d == '_' || d >= 0x80 || (c == '!' && d == '[')) return true;
+    }
+    return false;
+}
 /* Tokenize one line. *in_block carries an open block comment between lines;
  * cui__tokenize_ex carries richer multi-line lexical state (comments, markup tags & quoted attrs). */
 int cui__tokenize_ex(const cui__lang *L, bool json, const char *s, int n, int *state, cui__tok *out, int cap);

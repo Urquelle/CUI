@@ -364,6 +364,10 @@ static int cui__ed_scan_line(const cui__lang *L, const char *s, int i, int e, in
                     i += 4; st = 1;
                     continue;
                 }
+                if (!cui__markup_tag_open(s, e, i)) {
+                    i++;
+                    continue;
+                }
                 i++;
                 if (i < e && (s[i] == '/' || s[i] == '!' || s[i] == '?')) i++;
                 st = 2;
