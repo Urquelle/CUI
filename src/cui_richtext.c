@@ -467,7 +467,7 @@ static void rt_parse_style_attr(const char *s, int len, rt_mark *m, uint8_t *ali
             else if (rt_ieq(s + vs, vl, "justify")) *align = RT_AL_JUSTIFY;
             else if (rt_ieq(s + vs, vl, "left")) *align = RT_AL_LEFT;
         } else if (m && rt_ieq(s + ks, kl, "color")) {
-            uint8_t r, g, b;
+            uint8_t r = 0, g = 0, b = 0;
             if (rt_parse_css_color(s + vs, vl, &r, &g, &b)) {
                 if (!keep_tone) { m->tone = 255; m->cr = r; m->cg = g; m->cb = b; }
             }
