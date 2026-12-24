@@ -82,6 +82,10 @@ typedef struct {
     bool synced;
     bool init;
     bool source_mode;
+    bool src_dirty;
+    bool src_autofocus;
+    uint32_t doc_gen;
+    uint32_t src_epoch;
     /* undo history */
     rt_undo_entry undo[RT_UNDO_MAX];
     int undo_count, undo_pos;
@@ -92,6 +96,7 @@ typedef struct {
     char link_buf[512];
     bool link_focus;
     rt_pos link_a, link_b;
+    uint32_t link_gen;
     /* internal rich clipboard (used when OS clipboard text matches what we copied) */
     char *clip_plain;
     char *clip_html;
@@ -136,7 +141,11 @@ static rt_pos rt_pos_clamp(const rt_doc *d, rt_pos p) {
     p.blk = CUI_CLAMP(p.blk, 0, d->count - 1);
     const rt_block *B = &d->blocks[p.blk];
     if (B->kind == RT_BK_HR) p.off = 0;
-    else p.off = CUI_CLAMP(p.off, 0, B->len);
+    else {
+        p.off = CUI_CLAMP(p.off, 0, B->len);
+        while (p.off > 0 && p.off < B->len && ((unsigned char)B->text[p.off] & 0xC0) == 0x80)
+            p.off--;
+    }
     return p;
 }
 
@@ -308,13 +317,13 @@ static int rt_decode_entity(const char *s, int n, int i, char out[8], int *out_l
             for (int k = 2; k < el; k++) {
                 int d = rt_hex_digit(e[k]);
                 if (d < 0) { ok = false; break; }
-                cp = cp * 16 + (uint32_t)d;
+                if (cp <= 0x10FFFF) cp = cp * 16 + (uint32_t)d;
             }
         } else {
             ok = true;
             for (int k = 1; k < el; k++) {
                 if (e[k] < '0' || e[k] > '9') { ok = false; break; }
-                cp = cp * 10 + (uint32_t)(e[k] - '0');
+                if (cp <= 0x10FFFF) cp = cp * 10 + (uint32_t)(e[k] - '0');
             }
         }
         if (ok && cp > 0 && cp <= 0x10FFFF) {
@@ -380,7 +389,7 @@ static bool rt_find_attr(const char *s, int len, const char *name, const char **
                 if (i < len && s[i] == q) i++;
             } else {
                 vs = s + i;
-                while (i < len && !rt_ws((unsigned char)s[i]) && s[i] != '/') i++;
+                while (i < len && !rt_ws((unsigned char)s[i])) i++;
                 vl = (int)((s + i) - vs);
             }
         }
@@ -415,9 +424,13 @@ static bool rt_parse_css_color(const char *s, int len, uint8_t *r, uint8_t *g, u
         while (i < len && c < 3) {
             while (i < len && (rt_ws((unsigned char)s[i]) || s[i] == ',')) i++;
             int num = 0; bool any = false;
-            while (i < len && s[i] >= '0' && s[i] <= '9') { num = num * 10 + (s[i++] - '0'); any = true; }
+            while (i < len && s[i] >= '0' && s[i] <= '9') {
+                if (num < 255) num = CUI_MIN(255, num * 10 + (s[i] - '0'));
+                i++;
+                any = true;
+            }
             if (!any) break;
-            vals[c++] = CUI_CLAMP(num, 0, 255);
+            vals[c++] = num;
         }
         if (c == 3) { *r = (uint8_t)vals[0]; *g = (uint8_t)vals[1]; *b = (uint8_t)vals[2]; return true; }
     }
@@ -432,7 +445,7 @@ static bool rt_parse_css_color(const char *s, int len, uint8_t *r, uint8_t *g, u
     return false;
 }
 
-static void rt_parse_style_attr(const char *s, int len, rt_mark *m, uint8_t *align) {
+static void rt_parse_style_attr(const char *s, int len, rt_mark *m, uint8_t *align, bool keep_tone) {
     int i = 0;
     while (i < len) {
         while (i < len && (rt_ws((unsigned char)s[i]) || s[i] == ';')) i++;
@@ -456,7 +469,7 @@ static void rt_parse_style_attr(const char *s, int len, rt_mark *m, uint8_t *ali
         } else if (m && rt_ieq(s + ks, kl, "color")) {
             uint8_t r, g, b;
             if (rt_parse_css_color(s + vs, vl, &r, &g, &b)) {
-                if (m->tone == 0) { m->tone = 255; m->cr = r; m->cg = g; m->cb = b; }
+                if (!keep_tone) { m->tone = 255; m->cr = r; m->cg = g; m->cb = b; }
             }
         } else if (m && rt_ieq(s + ks, kl, "font-weight")) {
             if (rt_ieq(s + vs, vl, "bold") || rt_ieq(s + vs, vl, "600") || rt_ieq(s + vs, vl, "700") || rt_ieq(s + vs, vl, "800"))
@@ -478,7 +491,7 @@ static uint8_t rt_parse_align_attrs(const char *attrs, int alen) {
         else if (rt_ieq(v, vl, "right")) al = RT_AL_RIGHT;
         else if (rt_ieq(v, vl, "justify")) al = RT_AL_JUSTIFY;
     }
-    if (rt_find_attr(attrs, alen, "style", &v, &vl)) rt_parse_style_attr(v, vl, NULL, &al);
+    if (rt_find_attr(attrs, alen, "style", &v, &vl)) rt_parse_style_attr(v, vl, NULL, &al, false);
     return al;
 }
 
@@ -496,8 +509,10 @@ static void rt_parse_html(cui_ctx *ui, rt_doc *d, const char *html, int n) {
     rt_mark cur = rt_mark_default();
     rt_mark_frame mstack[64];
     int mdepth = 0;
+    int m_over = 0;
     uint8_t list_stack[16];
     int list_depth = 0;
+    int list_over = 0;
     int quote_depth = 0;
     bool in_pre = false;
     bool pre_skip_nl = false;
@@ -538,9 +553,12 @@ static void rt_parse_html(cui_ctx *ui, rt_doc *d, const char *html, int n) {
             int alen = te - tn;
             const char *tname = html + ts;
             const char *attrs = html + tn;
-            bool self_close = alen > 0 && attrs[alen - 1] == '/';
+            bool self_close = alen > 0 && attrs[alen - 1] == '/' &&
+                              (alen == 1 || rt_ws((unsigned char)attrs[alen - 2]) ||
+                               attrs[alen - 2] == '"' || attrs[alen - 2] == '\'');
             i = te < n ? te + 1 : n;
             if (tlen <= 0) continue;
+            if (in_pre) pre_skip_nl = false;
 
             /* skip script / style / head content */
             if (!closing && !self_close && (rt_ieq(tname, tlen, "script") || rt_ieq(tname, tlen, "style") || rt_ieq(tname, tlen, "head"))) {
@@ -567,13 +585,15 @@ static void rt_parse_html(cui_ctx *ui, rt_doc *d, const char *html, int n) {
             else if (rt_ieq(tname, tlen, "li")) bk = (list_depth > 0 && list_stack[list_depth - 1] == RT_BK_OL) ? RT_BK_OL : RT_BK_UL;
 
             if (rt_ieq(tname, tlen, "ul")) {
-                if (!closing) { if (list_depth < 16) list_stack[list_depth++] = RT_BK_UL; }
+                if (!closing) { if (list_depth < 16) list_stack[list_depth++] = RT_BK_UL; else list_over++; }
+                else if (list_over > 0) list_over--;
                 else if (list_depth > 0) list_depth--;
                 cur_blk = -1; pending_space = false;
                 continue;
             }
             if (rt_ieq(tname, tlen, "ol")) {
-                if (!closing) { if (list_depth < 16) list_stack[list_depth++] = RT_BK_OL; }
+                if (!closing) { if (list_depth < 16) list_stack[list_depth++] = RT_BK_OL; else list_over++; }
+                else if (list_over > 0) list_over--;
                 else if (list_depth > 0) list_depth--;
                 cur_blk = -1; pending_space = false;
                 continue;
@@ -640,38 +660,45 @@ static void rt_parse_html(cui_ctx *ui, rt_doc *d, const char *html, int n) {
                              rt_ieq(tname, tlen, "span");
             if (is_inline) {
                 if (!closing && !self_close) {
-                    if (mdepth < 64) {
+                    if (mdepth < 64 && m_over == 0) {
                         rt_mark_frame *fr = &mstack[mdepth++];
                         int cl = CUI_MIN(tlen, 15);
                         memcpy(fr->tag, tname, (size_t)cl);
                         fr->tag[cl] = 0;
                         fr->saved = cur;
-                    }
-                    if (rt_ieq(tname, tlen, "strong") || rt_ieq(tname, tlen, "b")) cur.flags |= RT_M_BOLD;
-                    else if (rt_ieq(tname, tlen, "em") || rt_ieq(tname, tlen, "i")) cur.flags |= RT_M_ITALIC;
-                    else if (rt_ieq(tname, tlen, "u")) cur.flags |= RT_M_UNDERLINE;
-                    else if (rt_ieq(tname, tlen, "s") || rt_ieq(tname, tlen, "del") || rt_ieq(tname, tlen, "strike")) cur.flags |= RT_M_STRIKE;
-                    else if (rt_ieq(tname, tlen, "code") && !in_pre) cur.flags |= RT_M_CODE;
-                    else if (rt_ieq(tname, tlen, "a")) {
-                        const char *href = NULL; int hlen = 0;
-                        if (rt_find_attr(attrs, alen, "href", &href, &hlen) && hlen > 0) {
-                            char *dec = NULL; int dl = 0;
-                            rt_decode_attr(ui, href, hlen, &dec, &dl);
-                            cur.link = rt_doc_intern_link(ui, d, dec, dl);
+                        if (rt_ieq(tname, tlen, "strong") || rt_ieq(tname, tlen, "b")) cur.flags |= RT_M_BOLD;
+                        else if (rt_ieq(tname, tlen, "em") || rt_ieq(tname, tlen, "i")) cur.flags |= RT_M_ITALIC;
+                        else if (rt_ieq(tname, tlen, "u")) cur.flags |= RT_M_UNDERLINE;
+                        else if (rt_ieq(tname, tlen, "s") || rt_ieq(tname, tlen, "del") || rt_ieq(tname, tlen, "strike")) cur.flags |= RT_M_STRIKE;
+                        else if (rt_ieq(tname, tlen, "code") && !in_pre) cur.flags |= RT_M_CODE;
+                        else if (rt_ieq(tname, tlen, "a")) {
+                            const char *href = NULL; int hlen = 0;
+                            if (rt_find_attr(attrs, alen, "href", &href, &hlen) && hlen > 0) {
+                                char *dec = NULL; int dl = 0;
+                                rt_decode_attr(ui, href, hlen, &dec, &dl);
+                                cur.link = rt_doc_intern_link(ui, d, dec, dl);
+                            }
+                        } else if (rt_ieq(tname, tlen, "span")) {
+                            const char *tv = NULL; int tl = 0;
+                            bool span_has_tone = false;
+                            if (rt_find_attr(attrs, alen, "data-tone", &tv, &tl)) {
+                                for (int k = 1; k < 8; k++) if (rt_ieq(tv, tl, rt_tone_names[k])) { cur.tone = (uint8_t)k; span_has_tone = true; break; }
+                            }
+                            if (rt_find_attr(attrs, alen, "style", &tv, &tl)) rt_parse_style_attr(tv, tl, &cur, NULL, span_has_tone);
                         }
-                    } else if (rt_ieq(tname, tlen, "span")) {
-                        const char *tv = NULL; int tl = 0;
-                        if (rt_find_attr(attrs, alen, "data-tone", &tv, &tl)) {
-                            for (int k = 1; k < 8; k++) if (rt_ieq(tv, tl, rt_tone_names[k])) { cur.tone = (uint8_t)k; break; }
-                        }
-                        if (rt_find_attr(attrs, alen, "style", &tv, &tl)) rt_parse_style_attr(tv, tl, &cur, NULL);
+                    } else {
+                        m_over++;
                     }
                 } else if (closing) {
-                    for (int k = mdepth - 1; k >= 0; k--) {
-                        if (rt_ieq(tname, tlen, mstack[k].tag)) {
-                            cur = mstack[k].saved;
-                            mdepth = k;
-                            break;
+                    if (m_over > 0) {
+                        m_over--;
+                    } else {
+                        for (int k = mdepth - 1; k >= 0; k--) {
+                            if (rt_ieq(tname, tlen, mstack[k].tag)) {
+                                cur = mstack[k].saved;
+                                mdepth = k;
+                                break;
+                            }
                         }
                     }
                 }
@@ -776,6 +803,20 @@ static void rt_w_align_attr(rt_writer *w, uint8_t align) {
     else if (align == RT_AL_JUSTIFY) rt_w_str(w, " style=\"text-align: justify\"");
 }
 
+static void rt_w_inline_text(rt_writer *w, const char *blk_text, int blk_len, int a, int b) {
+    for (int i = a; i < b && !w->overflow; i++) {
+        char c = blk_text[i];
+        if (c == '&') rt_w_str(w, "&amp;");
+        else if (c == '<') rt_w_str(w, "&lt;");
+        else if (c == '>') rt_w_str(w, "&gt;");
+        else if (c == '\n') rt_w_str(w, "<br>");
+        else if (c == '\t') rt_w_str(w, "&#9;");
+        else if (c == ' ' && (i == 0 || i + 1 == blk_len || blk_text[i - 1] == ' ' || blk_text[i - 1] == '\n' || blk_text[i + 1] == '\n'))
+            rt_w_str(w, "&nbsp;");
+        else rt_w_put(w, &c, 1);
+    }
+}
+
 static void rt_w_inline_runs(cui_ctx *ui, rt_writer *w, const rt_doc *d, const rt_block *B, int a, int b) {
     int i = a;
     while (i < b && !w->overflow) {
@@ -805,7 +846,7 @@ static void rt_w_inline_runs(cui_ctx *ui, rt_writer *w, const rt_doc *d, const r
         if (m.flags & RT_M_UNDERLINE) rt_w_str(w, "<u>");
         if (m.flags & RT_M_STRIKE) rt_w_str(w, "<s>");
         if (m.flags & RT_M_CODE) rt_w_str(w, "<code>");
-        rt_w_escaped(w, B->text + i, j - i, false, false);
+        rt_w_inline_text(w, B->text, B->len, i, j);
         if (m.flags & RT_M_CODE) rt_w_str(w, "</code>");
         if (m.flags & RT_M_STRIKE) rt_w_str(w, "</s>");
         if (m.flags & RT_M_UNDERLINE) rt_w_str(w, "</u>");
@@ -1052,8 +1093,8 @@ static rt_vline *rt_lay_add_line(cui_ctx *ui, rt_lay *L) {
     return ln;
 }
 
-static void rt_lay_append_seg(cui_ctx *ui, rt_lay *L, rt_vline *ln, int off, int len, float x, float w, rt_mark m, bool lead, bool trail) {
-    if (ln->seg_count > 0) {
+static void rt_lay_append_seg(cui_ctx *ui, rt_lay *L, rt_vline *ln, int off, int len, float x, float w, rt_mark m, bool lead, bool trail, bool allow_merge) {
+    if (allow_merge && ln->seg_count > 0) {
         rt_vseg *prev = &L->segs[ln->seg_first + ln->seg_count - 1];
         if (prev->off + prev->len == off && rt_mark_eq(prev->mark, m)) {
             prev->len += len;
@@ -1070,21 +1111,51 @@ static void rt_lay_append_seg(cui_ctx *ui, rt_lay *L, rt_vline *ln, int off, int
     ln->byte_end = off + len;
 }
 
-static void rt_lay_apply_align(rt_lay *L, rt_vline *ln, uint8_t align, float W, bool last_of_para) {
-    if (align == RT_AL_LEFT || ln->width >= W - 0.5f || ln->seg_count == 0) return;
+static void rt_lay_apply_align(rt_lay *L, const rt_block *B, rt_vline *ln, uint8_t align, float W, bool last_of_para) {
+    if (align == RT_AL_LEFT || ln->seg_count == 0) return;
     float extra = W - ln->width;
     if (align == RT_AL_CENTER) {
-        float dx = extra * 0.5f;
-        for (int k = 0; k < ln->seg_count; k++) L->segs[ln->seg_first + k].x += dx;
+        if (extra > 0.5f) {
+            float dx = extra * 0.5f;
+            for (int k = 0; k < ln->seg_count; k++) L->segs[ln->seg_first + k].x += dx;
+        }
     } else if (align == RT_AL_RIGHT) {
-        for (int k = 0; k < ln->seg_count; k++) L->segs[ln->seg_first + k].x += extra;
+        if (extra > 0.5f) {
+            for (int k = 0; k < ln->seg_count; k++) L->segs[ln->seg_first + k].x += extra;
+        }
     } else if (align == RT_AL_JUSTIFY && !last_of_para && !ln->hard_end) {
-        /* center-safe fallback: only justify when multiple segments exist */
-        int gaps = 0;
-        for (int k = 1; k < ln->seg_count; k++) gaps++;
-        if (gaps > 0) {
-            float step = CUI_MIN(extra / (float)gaps, 12.0f);
-            for (int k = 1; k < ln->seg_count; k++) L->segs[ln->seg_first + k].x += step * (float)k;
+        int first_vis = -1, last_vis = -1;
+        for (int k = 0; k < ln->seg_count; k++) {
+            const rt_vseg *s = &L->segs[ln->seg_first + k];
+            bool sp = s->len > 0 && (B->text[s->off] == ' ' || B->text[s->off] == '\t');
+            if (!sp) { if (first_vis < 0) first_vis = k; last_vis = k; }
+        }
+        if (first_vis >= 0 && last_vis > first_vis) {
+            float vis_w = (L->segs[ln->seg_first + last_vis].x + L->segs[ln->seg_first + last_vis].w) - L->segs[ln->seg_first].x;
+            float jextra = W - vis_w;
+            int gaps = 0;
+            bool prev_sp = false;
+            for (int k = first_vis + 1; k < last_vis; k++) {
+                const rt_vseg *s = &L->segs[ln->seg_first + k];
+                bool sp = s->len > 0 && (B->text[s->off] == ' ' || B->text[s->off] == '\t');
+                if (sp && !prev_sp) gaps++;
+                prev_sp = sp;
+            }
+            if (jextra > 0.5f && gaps > 0) {
+                float step = CUI_MIN(jextra / (float)gaps, 24.0f);
+                float acc = 0;
+                prev_sp = false;
+                for (int k = 0; k < ln->seg_count; k++) {
+                    rt_vseg *s = &L->segs[ln->seg_first + k];
+                    bool sp = s->len > 0 && (B->text[s->off] == ' ' || B->text[s->off] == '\t');
+                    s->x += acc;
+                    if (k > first_vis && k < last_vis && sp && !prev_sp) {
+                        s->w += step;
+                        acc += step;
+                    }
+                    prev_sp = sp;
+                }
+            }
         }
     }
 }
@@ -1160,7 +1231,7 @@ static void rt_layout_block(cui_ctx *ui, rt_lay *L, const rt_block *B, int bi, f
             if (!is_sp && x > 0 && x + tw > W) {
                 L->lines[ln_idx].width = x;
                 L->lines[ln_idx].hard_end = false;
-                rt_lay_apply_align(L, &L->lines[ln_idx], B->align, W, false);
+                rt_lay_apply_align(L, B, &L->lines[ln_idx], B->align, W, false);
                 *cur_y += lh;
                 ln = rt_lay_add_line(ui, L);
                 ln_idx = L->line_count - 1;
@@ -1169,6 +1240,7 @@ static void rt_layout_block(cui_ctx *ui, rt_lay *L, const rt_block *B, int bi, f
                 ln->seg_first = L->seg_count; ln->seg_count = 0;
                 x = 0;
             }
+            bool allow_merge = B->align != RT_AL_JUSTIFY;
             if (is_sp || x + tw <= W) {
                 for (int p = pos; p < tok_end; ) {
                     rt_mark m = B->marks[p];
@@ -1177,7 +1249,7 @@ static void rt_layout_block(cui_ctx *ui, rt_lay *L, const rt_block *B, int bi, f
                     bool lead = (m.flags & RT_M_CODE) && (p == 0 || !rt_mark_eq(B->marks[p - 1], m));
                     bool trail = (m.flags & RT_M_CODE) && (q == B->len || !rt_mark_eq(B->marks[q], m));
                     float pw = rt_measure_piece(ui, &L->fonts, B->kind, B->text + p, q - p, m, lead, trail);
-                    rt_lay_append_seg(ui, L, &L->lines[ln_idx], p, q - p, x, pw, m, lead, trail);
+                    rt_lay_append_seg(ui, L, &L->lines[ln_idx], p, q - p, x, pw, m, lead, trail, allow_merge);
                     x += pw;
                     p = q;
                 }
@@ -1196,12 +1268,14 @@ static void rt_layout_block(cui_ctx *ui, rt_lay *L, const rt_block *B, int bi, f
                         bool lead = (m.flags & RT_M_CODE) && (k == 0 || !rt_mark_eq(B->marks[k - 1], m));
                         bool trail = (m.flags & RT_M_CODE) && (nk == B->len || !rt_mark_eq(B->marks[nk], m));
                         float cw = rt_measure_piece(ui, &L->fonts, B->kind, B->text + k, nk - k, m, lead, trail);
-                        if (x + cw > W && x > 0 && k > chunk) {
-                            bool cl = (m.flags & RT_M_CODE) && (chunk == 0 || !rt_mark_eq(B->marks[chunk - 1], m));
-                            rt_lay_append_seg(ui, L, &L->lines[ln_idx], chunk, k - chunk, chunk_x, x - chunk_x, m, cl, false);
+                        if (x + cw > W && x > 0) {
+                            if (k > chunk) {
+                                bool cl = (m.flags & RT_M_CODE) && (chunk == 0 || !rt_mark_eq(B->marks[chunk - 1], m));
+                                rt_lay_append_seg(ui, L, &L->lines[ln_idx], chunk, k - chunk, chunk_x, x - chunk_x, m, cl, false, allow_merge);
+                            }
                             L->lines[ln_idx].width = x;
                             L->lines[ln_idx].hard_end = false;
-                            rt_lay_apply_align(L, &L->lines[ln_idx], B->align, W, false);
+                            rt_lay_apply_align(L, B, &L->lines[ln_idx], B->align, W, false);
                             *cur_y += lh;
                             ln = rt_lay_add_line(ui, L);
                             ln_idx = L->line_count - 1;
@@ -1216,7 +1290,7 @@ static void rt_layout_block(cui_ctx *ui, rt_lay *L, const rt_block *B, int bi, f
                     if (run_end > chunk) {
                         bool cl = (m.flags & RT_M_CODE) && (chunk == 0 || !rt_mark_eq(B->marks[chunk - 1], m));
                         bool ct = (m.flags & RT_M_CODE) && (run_end == B->len || !rt_mark_eq(B->marks[run_end], m));
-                        rt_lay_append_seg(ui, L, &L->lines[ln_idx], chunk, run_end - chunk, chunk_x, x - chunk_x, m, cl, ct);
+                        rt_lay_append_seg(ui, L, &L->lines[ln_idx], chunk, run_end - chunk, chunk_x, x - chunk_x, m, cl, ct, allow_merge);
                     }
                     p = run_end;
                 }
@@ -1225,7 +1299,7 @@ static void rt_layout_block(cui_ctx *ui, rt_lay *L, const rt_block *B, int bi, f
         }
         L->lines[ln_idx].width = x;
         L->lines[ln_idx].hard_end = true;
-        rt_lay_apply_align(L, &L->lines[ln_idx], B->align, W, !has_br);
+        rt_lay_apply_align(L, B, &L->lines[ln_idx], B->align, W, !has_br);
         *cur_y += lh;
 
         if (!has_br) break;
@@ -1358,9 +1432,26 @@ static rt_pos rt_hit_doc(cui_ctx *ui, const rt_lay *L, const rt_doc *d, float do
 /* Undo / Redo & document mutations                                         */
 /* ------------------------------------------------------------------------ */
 
-static void rt_undo_push(cui_ctx *ui, rt_state *st, const char *cur_html, int kind) {
+static void rt_clear_undo(cui_ctx *ui, rt_state *st) {
+    for (int i = 0; i < RT_UNDO_MAX; i++) {
+        cui__free(ui, st->undo[i].html);
+        st->undo[i].html = NULL;
+    }
+    st->undo_count = 0;
+    st->undo_pos = 0;
+    st->last_edit = 0;
+    st->last_kind = 0;
+    st->last_caret.blk = 0; st->last_caret.off = 0;
+}
+
+static void rt_clear_clip(cui_ctx *ui, rt_state *st) {
+    cui__free(ui, st->clip_plain); st->clip_plain = NULL;
+    cui__free(ui, st->clip_html); st->clip_html = NULL;
+}
+
+static void rt_undo_push(cui_ctx *ui, rt_state *st, const char *cur_html, int kind, rt_pos pre_caret, rt_pos pre_anchor) {
     if (ui->time - st->last_edit < 1.0 && st->undo_pos > 0 && st->undo_pos == st->undo_count &&
-        kind == st->last_kind && kind != 3 && rt_pos_cmp(st->caret, st->last_caret) == 0) {
+        kind == st->last_kind && kind != 3 && rt_pos_cmp(pre_caret, st->last_caret) == 0) {
         st->last_edit = ui->time;
         return;
     }
@@ -1379,28 +1470,31 @@ static void rt_undo_push(cui_ctx *ui, rt_state *st, const char *cur_html, int ki
     size_t n = strlen(cur_html);
     st->undo[st->undo_count].html = cui__alloc(ui, n + 1);
     memcpy(st->undo[st->undo_count].html, cur_html, n + 1);
-    st->undo[st->undo_count].caret = st->caret;
-    st->undo[st->undo_count].anchor = st->anchor;
+    st->undo[st->undo_count].caret = pre_caret;
+    st->undo[st->undo_count].anchor = pre_anchor;
     st->undo_count++;
     st->undo_pos = st->undo_count;
 }
 
-static bool rt_undo_step(cui_ctx *ui, rt_state *st, char *html, size_t cap, bool redo) {
+static bool rt_undo_step(cui_ctx *ui, rt_state *st, char *html, size_t cap, bool redo, bool *refused) {
     if (!redo) {
+        if (st->undo_pos <= 0) return false;
+        size_t need = strlen(st->undo[st->undo_pos - 1].html);
+        if (need + 1 > cap) { if (refused) *refused = true; return false; }
         if (st->undo_pos == st->undo_count) {
-            rt_undo_push(ui, st, html, 3);
+            rt_undo_push(ui, st, html, 3, st->caret, st->anchor);
             st->undo_pos--;
             st->last_edit = 0;
         }
-        if (st->undo_pos <= 0) return false;
         st->undo_pos--;
     } else {
         if (st->undo_pos + 1 >= st->undo_count) return false;
+        size_t need = strlen(st->undo[st->undo_pos + 1].html);
+        if (need + 1 > cap) { if (refused) *refused = true; return false; }
         st->undo_pos++;
     }
     const rt_undo_entry *e = &st->undo[st->undo_pos];
     size_t n = strlen(e->html);
-    if (n + 1 > cap) return false;
     memcpy(html, e->html, n + 1);
     rt_parse_html(ui, &st->doc, html, (int)n);
     st->caret = rt_pos_clamp(&st->doc, e->caret);
@@ -1408,6 +1502,8 @@ static bool rt_undo_step(cui_ctx *ui, rt_state *st, char *html, size_t cap, bool
     st->has_active_mark = false;
     st->html_len = (int)n;
     st->html_hash = rt_hash_bytes(html, (int)n);
+    st->doc_gen++;
+    if (st->src_dirty) { st->src_epoch++; st->src_dirty = false; }
     return true;
 }
 
@@ -1503,6 +1599,13 @@ static void rt_insert_html_fragment(cui_ctx *ui, rt_state *st, const char *frag)
             rt_block_delete(cur, st->caret.off, cur->len);
         }
     }
+    /* Remap fragment link IDs into destination doc once */
+    int16_t *lmap = NULL;
+    if (tmp.link_count > 0) {
+        lmap = cui__frame_alloc(ui, (size_t)tmp.link_count * sizeof(int16_t));
+        for (int li = 0; li < tmp.link_count; li++)
+            lmap[li] = rt_doc_intern_link(ui, &st->doc, tmp.links[li], (int)strlen(tmp.links[li]));
+    }
     for (int bi = 0; bi < tmp.count; bi++) {
         rt_block *S = &tmp.blocks[bi];
         if (bi > 0) {
@@ -1510,13 +1613,23 @@ static void rt_insert_html_fragment(cui_ctx *ui, rt_state *st, const char *frag)
             st->caret.blk++; st->caret.off = 0;
         }
         rt_block *D = &st->doc.blocks[st->caret.blk];
-        if (S->kind != RT_BK_HR && D->kind != RT_BK_HR) {
-            for (int k = 0; k < S->len; k++) {
-                rt_mark m = S->marks[k];
-                if (m.link >= 0 && m.link < tmp.link_count)
-                    m.link = rt_doc_intern_link(ui, &st->doc, tmp.links[m.link], (int)strlen(tmp.links[m.link]));
-                rt_block_insert(ui, D, st->caret.off++, S->text + k, 1, m);
+        if (bi == 0 && D->len == 0 && tail_len == 0 && D->kind != RT_BK_HR && (D->kind == RT_BK_P || S->kind != RT_BK_P)) {
+            D->kind = S->kind;
+            D->align = S->align;
+        }
+        if (S->kind != RT_BK_HR && D->kind != RT_BK_HR && S->len > 0) {
+            if (lmap) {
+                for (int k = 0; k < S->len; k++) {
+                    int16_t l = S->marks[k].link;
+                    S->marks[k].link = (l >= 0 && l < tmp.link_count) ? lmap[l] : -1;
+                }
             }
+            if (D->kind == RT_BK_CODE) {
+                rt_block_insert(ui, D, st->caret.off, S->text, S->len, rt_mark_default());
+            } else {
+                rt_block_insert_marks(ui, D, st->caret.off, S->text, S->marks, S->len);
+            }
+            st->caret.off += S->len;
         }
     }
     if (tail_len > 0) {
@@ -1596,30 +1709,28 @@ static void rt_apply_link(cui_ctx *ui, rt_state *st, rt_pos lo, rt_pos hi, const
     lo = rt_pos_clamp(&st->doc, lo);
     hi = rt_pos_clamp(&st->doc, hi);
     if (rt_pos_cmp(lo, hi) == 0) {
-        if (lid >= 0) {
-            /* insert link URL as clickable text when nothing was selected */
+        rt_block *B = &st->doc.blocks[lo.blk];
+        int idx = -1;
+        if (B->kind != RT_BK_HR && B->kind != RT_BK_CODE && B->len > 0) {
+            if (lo.off > 0 && B->marks[lo.off - 1].link >= 0) idx = lo.off - 1;
+            else if (lo.off < B->len && B->marks[lo.off].link >= 0) idx = lo.off;
+        }
+        if (idx >= 0) {
+            int16_t cur_l = B->marks[idx].link;
+            int a = idx, b = idx + 1;
+            while (a > 0 && B->marks[a - 1].link == cur_l) a--;
+            while (b < B->len && B->marks[b].link == cur_l) b++;
+            for (int k = a; k < b; k++) B->marks[k].link = lid;
+            st->has_active_mark = false;
+        } else if (lid >= 0 && B->kind != RT_BK_HR && B->kind != RT_BK_CODE) {
+            /* insert link URL as clickable text when caret is not on an existing link */
             rt_mark m = rt_mark_at_caret(st);
             m.link = lid;
-            rt_block *B = &st->doc.blocks[lo.blk];
-            if (B->kind != RT_BK_HR && B->kind != RT_BK_CODE) {
-                int ul = (int)strlen(url);
-                rt_block_insert(ui, B, lo.off, url, ul, m);
-                st->caret.blk = lo.blk; st->caret.off = lo.off + ul;
-                st->anchor = st->caret;
-            }
-        } else {
-            /* remove link around caret */
-            rt_block *B = &st->doc.blocks[lo.blk];
-            if (B->kind != RT_BK_HR && B->len > 0) {
-                int idx = CUI_CLAMP(lo.off > 0 ? lo.off - 1 : 0, 0, B->len - 1);
-                int16_t cur_l = B->marks[idx].link;
-                if (cur_l >= 0) {
-                    int a = idx, b = idx;
-                    while (a > 0 && B->marks[a - 1].link == cur_l) a--;
-                    while (b < B->len && B->marks[b].link == cur_l) b++;
-                    for (int k = a; k < b; k++) B->marks[k].link = -1;
-                }
-            }
+            int ul = (int)strlen(url);
+            rt_block_insert(ui, B, lo.off, url, ul, m);
+            st->caret.blk = lo.blk; st->caret.off = lo.off + ul;
+            st->anchor = st->caret;
+            st->has_active_mark = false;
         }
         return;
     }
@@ -1722,8 +1833,8 @@ static void rt_do_enter(cui_ctx *ui, rt_state *st, bool shift) {
     st->has_active_mark = false;
 }
 
-static void rt_do_backspace(cui_ctx *ui, rt_state *st, bool word) {
-    if (rt_pos_cmp(st->caret, st->anchor) != 0) { rt_delete_selection(ui, st); return; }
+static bool rt_do_backspace(cui_ctx *ui, rt_state *st, bool word) {
+    if (rt_pos_cmp(st->caret, st->anchor) != 0) { rt_delete_selection(ui, st); return true; }
     rt_block *B = &st->doc.blocks[st->caret.blk];
     if (B->kind == RT_BK_HR) {
         if (st->doc.count > 1) {
@@ -1735,7 +1846,7 @@ static void rt_do_backspace(cui_ctx *ui, rt_state *st, bool word) {
         } else {
             B->kind = RT_BK_P;
         }
-        return;
+        return true;
     }
     if (st->caret.off > 0) {
         int to = word ? cui__edit_word_left(B->text, st->caret.off) : cui__utf8_prev(B->text, st->caret.off);
@@ -1743,12 +1854,12 @@ static void rt_do_backspace(cui_ctx *ui, rt_state *st, bool word) {
         st->caret.off = to;
         st->anchor = st->caret;
         st->has_active_mark = false;
-        return;
+        return true;
     }
     /* at offset 0 of a styled block: first convert back to paragraph */
     if (B->kind != RT_BK_P) {
         B->kind = RT_BK_P;
-        return;
+        return true;
     }
     if (st->caret.blk > 0) {
         rt_block *prev = &st->doc.blocks[st->caret.blk - 1];
@@ -1756,7 +1867,7 @@ static void rt_do_backspace(cui_ctx *ui, rt_state *st, bool word) {
             rt_doc_remove_block(ui, &st->doc, st->caret.blk - 1);
             st->caret.blk--;
             st->anchor = st->caret;
-            return;
+            return true;
         }
         int join_off = prev->len;
         if (B->len > 0) rt_block_insert_marks(ui, prev, prev->len, B->text, B->marks, B->len);
@@ -1765,11 +1876,13 @@ static void rt_do_backspace(cui_ctx *ui, rt_state *st, bool word) {
         st->caret.off = join_off;
         st->anchor = st->caret;
         st->has_active_mark = false;
+        return true;
     }
+    return false;
 }
 
-static void rt_do_delete_fwd(cui_ctx *ui, rt_state *st, bool word) {
-    if (rt_pos_cmp(st->caret, st->anchor) != 0) { rt_delete_selection(ui, st); return; }
+static bool rt_do_delete_fwd(cui_ctx *ui, rt_state *st, bool word) {
+    if (rt_pos_cmp(st->caret, st->anchor) != 0) { rt_delete_selection(ui, st); return true; }
     rt_block *B = &st->doc.blocks[st->caret.blk];
     if (B->kind == RT_BK_HR) {
         if (st->doc.count > 1) {
@@ -1779,24 +1892,26 @@ static void rt_do_delete_fwd(cui_ctx *ui, rt_state *st, bool word) {
         } else {
             B->kind = RT_BK_P;
         }
-        return;
+        return true;
     }
     if (st->caret.off < B->len) {
         int to = word ? cui__edit_word_right(B->text, B->len, st->caret.off) : cui__utf8_next(B->text, B->len, st->caret.off);
         rt_block_delete(B, st->caret.off, to);
         st->has_active_mark = false;
-        return;
+        return true;
     }
     if (st->caret.blk + 1 < st->doc.count) {
         rt_block *nxt = &st->doc.blocks[st->caret.blk + 1];
         if (nxt->kind == RT_BK_HR) {
             rt_doc_remove_block(ui, &st->doc, st->caret.blk + 1);
-            return;
+            return true;
         }
         if (nxt->len > 0) rt_block_insert_marks(ui, B, B->len, nxt->text, nxt->marks, nxt->len);
         rt_doc_remove_block(ui, &st->doc, st->caret.blk + 1);
         st->has_active_mark = false;
+        return true;
     }
+    return false;
 }
 
 static void rt_word_bounds(const rt_block *B, int off, int *a, int *b) {
@@ -2108,7 +2223,7 @@ static void rt_tb_glyph_on(cui_ctx *ui, int anchor, int kind, cui_color c) {
 typedef struct {
     cui_ctx *ui;
     const char *id_str;
-    cui_id id, body_id, scroll_id, link_pid;
+    cui_id id, body_id, scroll_id, link_pid, link_anchor_id;
     rt_state *st;
     char *html;
     size_t cap;
@@ -2123,39 +2238,59 @@ typedef struct {
     float view_h;
     bool over_vbar;
     cui_interact lr;
+    /* pre-edit transaction state for rollback & deferred undo push */
+    int edit_kind;
+    rt_pos edit_caret, edit_anchor;
+    rt_mark edit_active_mark;
+    bool edit_has_active_mark;
 } rt_frame;
 
+static const rt_block *rt_cur_block(const rt_state *st) {
+    return &st->doc.blocks[CUI_CLAMP(st->caret.blk, 0, st->doc.count - 1)];
+}
+
+static void rt_begin_edit(rt_frame *F, int kind) {
+    F->edit_kind = kind;
+    F->edit_caret = F->st->caret;
+    F->edit_anchor = F->st->anchor;
+    F->edit_active_mark = F->st->active_mark;
+    F->edit_has_active_mark = F->st->has_active_mark;
+}
+
 static bool rt_commit(rt_frame *F) {
+    if (F->ro) return false;
     int new_len = 0;
     char *tmp = cui__frame_alloc(F->ui, F->cap);
     if (!rt_serialize_html(F->ui, &F->st->doc, tmp, F->cap, &new_len)) {
-        /* rollback from last undo entry; caller's html buffer stays untouched */
-        if (F->st->undo_pos > 0) {
-            const rt_undo_entry *e = &F->st->undo[F->st->undo_pos - 1];
-            rt_parse_html(F->ui, &F->st->doc, e->html, (int)strlen(e->html));
-            F->st->caret = rt_pos_clamp(&F->st->doc, e->caret);
-            F->st->anchor = rt_pos_clamp(&F->st->doc, e->anchor);
-        }
+        /* rollback to the current committed HTML buffer, preserving undo/redo history */
+        rt_parse_html(F->ui, &F->st->doc, F->html, F->st->html_len);
+        F->st->caret = rt_pos_clamp(&F->st->doc, F->edit_caret);
+        F->st->anchor = rt_pos_clamp(&F->st->doc, F->edit_anchor);
+        F->st->active_mark = F->edit_active_mark;
+        F->st->has_active_mark = F->edit_has_active_mark;
         F->res->refused = true;
         return false;
     }
+    if (new_len == F->st->html_len && memcmp(tmp, F->html, (size_t)new_len) == 0) {
+        return true;
+    }
+    rt_undo_push(F->ui, F->st, F->html, F->edit_kind, F->edit_caret, F->edit_anchor);
     memcpy(F->html, tmp, (size_t)new_len + 1);
     F->st->html_len = new_len;
     F->st->html_hash = rt_hash_bytes(F->html, new_len);
     F->st->last_caret = F->st->caret;
+    F->st->doc_gen++;
+    if (F->st->src_dirty) { F->st->src_epoch++; F->st->src_dirty = false; }
     F->res->changed = true;
     F->mutated = true;
     F->reveal = true;
     return true;
 }
 
-static void rt_begin_edit(rt_frame *F, int kind) {
-    rt_undo_push(F->ui, F->st, F->html, kind);
-}
-
 static void rt_open_link_popover(rt_frame *F) {
     rt_state *st = F->st;
     rt_sel_norm(st->caret, st->anchor, &st->link_a, &st->link_b);
+    st->link_gen = st->doc_gen;
     st->link_buf[0] = 0;
     /* pre-fill if selection or caret is on an existing link */
     rt_block *B = &st->doc.blocks[st->link_a.blk];
@@ -2171,6 +2306,78 @@ static void rt_open_link_popover(rt_frame *F) {
     }
     st->link_focus = true;
     cui__popup_set(F->ui, F->link_pid, true);
+}
+
+static void rt_build_link_popover(rt_frame *F) {
+    cui_ctx *ui = F->ui;
+    rt_state *st = F->st;
+    bool dis = F->ro || st->source_mode;
+
+    cui_push_id(ui, F->id_str);
+    cui_push_id(ui, "#tb");
+
+    if (F->open_link_req) {
+        if (!dis) rt_open_link_popover(F);
+        F->open_link_req = false;
+    }
+
+    cui_popup *lp = cui__popup_get(ui, F->link_pid, false);
+    if (lp && lp->open && (dis || st->doc_gen != st->link_gen)) {
+        cui__popup_set(ui, F->link_pid, false);
+        st->link_focus = false;
+    }
+
+    cui_id anchor = F->link_anchor_id ? F->link_anchor_id : F->body_id;
+    int place = F->link_anchor_id ? CUI_PLACE_BOTTOM_START : CUI_PLACE_TOP_START;
+    if (cui__popup_begin(ui, F->link_pid, anchor, place, 290, 10, 8, false)) {
+        bool can_edit = !dis && st->doc_gen == st->link_gen;
+        int row = cui__node_new(ui, 0);
+        ui->nodes[row].dir = CUI_COLUMN; ui->nodes[row].gap = 8; ui->nodes[row].w = CUI_FILL;
+        cui__open(ui, row);
+        cui_input_opts io;
+        memset(&io, 0, sizeof io);
+        io.size = CUI_SIZE_SM;
+        io.width = CUI_FILL;
+        io.disabled = !can_edit;
+        io.placeholder = "https://example.com";
+        io.icon = CUI_ICON_LINK;
+        if (st->link_focus && can_edit) {
+            ui->focus = cui_make_id(ui, "link_url");
+            ui->tf_select_all = ui->focus;
+            st->link_focus = false;
+        }
+        int fl = cui_input_ex(ui, "link_url", st->link_buf, sizeof st->link_buf, &io);
+        int acts = cui__node_new(ui, 0);
+        ui->nodes[acts].dir = CUI_ROW; ui->nodes[acts].gap = 6; ui->nodes[acts].w = CUI_FILL;
+        ui->nodes[acts].justify = CUI_JUSTIFY_END;
+        cui__open(ui, acts);
+        cui_button_opts rb;
+        memset(&rb, 0, sizeof rb);
+        rb.size = CUI_SIZE_SM; rb.variant = CUI_BUTTON_GHOST; rb.disabled = !can_edit;
+        if (cui_button_ex(ui, "Remove", &rb) && can_edit) {
+            rt_begin_edit(F, 3);
+            rt_apply_link(ui, st, st->link_a, st->link_b, NULL);
+            rt_commit(F);
+            cui__popup_set(ui, F->link_pid, false);
+            ui->focus = F->body_id;
+        }
+        cui_button_opts ab;
+        memset(&ab, 0, sizeof ab);
+        ab.size = CUI_SIZE_SM; ab.variant = CUI_BUTTON_PRIMARY; ab.disabled = !can_edit;
+        if ((cui_button_ex(ui, "Apply", &ab) || (fl & CUI_SUBMITTED)) && can_edit) {
+            rt_begin_edit(F, 3);
+            rt_apply_link(ui, st, st->link_a, st->link_b, st->link_buf);
+            rt_commit(F);
+            cui__popup_set(ui, F->link_pid, false);
+            ui->focus = F->body_id;
+        }
+        cui__close(ui);
+        cui__close(ui);
+        cui__popup_end(ui);
+    }
+
+    cui_pop_id(ui);
+    cui_pop_id(ui);
 }
 
 /* ---- Toolbar ---- */
@@ -2205,7 +2412,6 @@ static void rt_build_toolbar(rt_frame *F) {
     bool dis = F->ro || src;
 
     rt_mark cur_m = rt_mark_at_caret(st);
-    const rt_block *cur_b = &st->doc.blocks[CUI_CLAMP(st->caret.blk, 0, st->doc.count - 1)];
 
     int bar = cui__node_new(ui, 0);
     cui_node *bn = &ui->nodes[bar];
@@ -2228,11 +2434,13 @@ static void rt_build_toolbar(rt_frame *F) {
             { "Blockquote", RT_BK_QUOTE, 13, CUI_FONT_BODY },
             { "Code block", RT_BK_CODE,  12, CUI_FONT_MONO },
         };
+        uint8_t bk = rt_cur_block(st)->kind;
         int cur_idx = 0;
-        for (int k = 0; k < CUI_COUNTOF(styles); k++) if (styles[k].kind == cur_b->kind) { cur_idx = k; break; }
+        for (int k = 0; k < CUI_COUNTOF(styles); k++) if (styles[k].kind == bk) { cur_idx = k; break; }
         cui_id tid = cui_make_id(ui, "blk_trig"), pid = tid ^ 0xB10Cu;
         cui_popup *pp = cui__popup_get(ui, pid, false);
         bool open = pp && pp->open;
+        if (dis && open) { cui__popup_set(ui, pid, false); open = false; }
         cui__tween(ui, &st->style_chev, open ? 1.0f : 0.0f, CUI__T_STATE);
 
         cui_button_opts bo;
@@ -2253,9 +2461,10 @@ static void rt_build_toolbar(rt_frame *F) {
                 cui_menu_item_opts mo;
                 memset(&mo, 0, sizeof mo);
                 mo.checked = k == cur_idx;
+                mo.disabled = dis;
                 mo.font = styles[k].pf;
                 mo.text_size = styles[k].ps;
-                if (cui_menu_item_ex(ui, styles[k].name, &mo)) {
+                if (cui_menu_item_ex(ui, styles[k].name, &mo) && !dis) {
                     rt_begin_edit(F, 3);
                     rt_set_block_kind(st, styles[k].kind);
                     rt_commit(F);
@@ -2269,6 +2478,7 @@ static void rt_build_toolbar(rt_frame *F) {
     rt_tb_sep(ui);
 
     /* 2. Inline formatting: Bold, Italic, Underline, Strike, Inline Code */
+    cur_m = rt_mark_at_caret(st);
     if (rt_tb_icon_btn(ui, "bold", CUI_ICON_BOLD, (cur_m.flags & RT_M_BOLD) != 0, dis, "Bold", "Ctrl B")) {
         rt_begin_edit(F, 3); rt_toggle_flag(st, RT_M_BOLD); rt_commit(F); ui->focus = F->body_id;
     }
@@ -2293,9 +2503,11 @@ static void rt_build_toolbar(rt_frame *F) {
 
     /* 3. Color swatch dropdown */
     {
+        cur_m = rt_mark_at_caret(st);
         cui_id cpid = cui_make_id(ui, "col_pop") ^ 0xC010u;
         cui_popup *pp = cui__popup_get(ui, cpid, false);
         bool open = pp && pp->open;
+        if (dis && open) { cui__popup_set(ui, cpid, false); open = false; }
         if (rt_tb_icon_btn(ui, "color", CUI_ICON_PALETTE, open || cur_m.tone != 0, dis, "Text color", NULL)) {
             cui__popup_set(ui, cpid, !open);
         }
@@ -2316,8 +2528,8 @@ static void rt_build_toolbar(rt_frame *F) {
                 sn->radius = CUI_CORNERS(6);
                 if (sel) { sn->border = 2; sn->border_color = CUI_C(ui, SURFACE_RAISED); }
                 cui__mark_interactive(ui, sw, CUI_IF_FOCUSABLE);
-                if (sr.hovered) cui__set_cursor(ui, CUI_CURSOR_HAND);
-                if (sr.clicked) {
+                if (sr.hovered && !dis) cui__set_cursor(ui, CUI_CURSOR_HAND);
+                if (sr.clicked && !dis) {
                     rt_begin_edit(F, 3);
                     rt_apply_tone(st, (uint8_t)k);
                     rt_commit(F);
@@ -2330,69 +2542,25 @@ static void rt_build_toolbar(rt_frame *F) {
         }
     }
 
-    /* 4. Link button + popover */
+    /* 4. Link button (popover itself is built outside the toolbar so Ctrl+K works with no_toolbar) */
     {
+        cur_m = rt_mark_at_caret(st);
         cui_popup *lp = cui__popup_get(ui, F->link_pid, false);
         bool open = lp && lp->open;
         if (rt_tb_icon_btn(ui, "link", CUI_ICON_LINK, open || cur_m.link >= 0, dis, "Insert link", "Ctrl K")) {
             if (open) cui__popup_set(ui, F->link_pid, false);
             else rt_open_link_popover(F);
         }
-        cui_id ltid = ui->last_id;
-        if (F->open_link_req && !dis) { rt_open_link_popover(F); F->open_link_req = false; }
-        if (cui__popup_begin(ui, F->link_pid, ltid, CUI_PLACE_BOTTOM_START, 290, 10, 8, false)) {
-            int row = cui__node_new(ui, 0);
-            ui->nodes[row].dir = CUI_COLUMN; ui->nodes[row].gap = 8; ui->nodes[row].w = CUI_FILL;
-            cui__open(ui, row);
-            cui_input_opts io;
-            memset(&io, 0, sizeof io);
-            io.size = CUI_SIZE_SM;
-            io.width = CUI_FILL;
-            io.placeholder = "https://example.com";
-            io.icon = CUI_ICON_LINK;
-            if (st->link_focus) {
-                ui->focus = cui_make_id(ui, "link_url");
-                ui->tf_select_all = ui->focus;
-                st->link_focus = false;
-            }
-            int fl = cui_input_ex(ui, "link_url", st->link_buf, sizeof st->link_buf, &io);
-            int acts = cui__node_new(ui, 0);
-            ui->nodes[acts].dir = CUI_ROW; ui->nodes[acts].gap = 6; ui->nodes[acts].w = CUI_FILL;
-            ui->nodes[acts].justify = CUI_JUSTIFY_END;
-            cui__open(ui, acts);
-            cui_button_opts rb;
-            memset(&rb, 0, sizeof rb);
-            rb.size = CUI_SIZE_SM; rb.variant = CUI_BUTTON_GHOST;
-            if (cui_button_ex(ui, "Remove", &rb)) {
-                rt_begin_edit(F, 3);
-                rt_apply_link(ui, st, st->link_a, st->link_b, NULL);
-                rt_commit(F);
-                cui__popup_set(ui, F->link_pid, false);
-                ui->focus = F->body_id;
-            }
-            cui_button_opts ab;
-            memset(&ab, 0, sizeof ab);
-            ab.size = CUI_SIZE_SM; ab.variant = CUI_BUTTON_PRIMARY;
-            if (cui_button_ex(ui, "Apply", &ab) || (fl & CUI_SUBMITTED)) {
-                rt_begin_edit(F, 3);
-                rt_apply_link(ui, st, st->link_a, st->link_b, st->link_buf);
-                rt_commit(F);
-                cui__popup_set(ui, F->link_pid, false);
-                ui->focus = F->body_id;
-            }
-            cui__close(ui);
-            cui__close(ui);
-            cui__popup_end(ui);
-        }
+        F->link_anchor_id = ui->last_id;
     }
 
     rt_tb_sep(ui);
 
     /* 5. Lists & HR */
-    if (rt_tb_icon_btn(ui, "ul", CUI_ICON_LIST, cur_b->kind == RT_BK_UL, dis, "Bulleted list", NULL)) {
+    if (rt_tb_icon_btn(ui, "ul", CUI_ICON_LIST, rt_cur_block(st)->kind == RT_BK_UL, dis, "Bulleted list", NULL)) {
         rt_begin_edit(F, 3); rt_set_block_kind(st, RT_BK_UL); rt_commit(F); ui->focus = F->body_id;
     }
-    if (rt_tb_icon_btn(ui, "ol", CUI_ICON_HASH, cur_b->kind == RT_BK_OL, dis, "Numbered list", NULL)) {
+    if (rt_tb_icon_btn(ui, "ol", CUI_ICON_HASH, rt_cur_block(st)->kind == RT_BK_OL, dis, "Numbered list", NULL)) {
         rt_begin_edit(F, 3); rt_set_block_kind(st, RT_BK_OL); rt_commit(F); ui->focus = F->body_id;
     }
     if (rt_tb_icon_btn(ui, "hr", CUI_ICON_MINUS, false, dis, "Horizontal rule", NULL)) {
@@ -2401,10 +2569,11 @@ static void rt_build_toolbar(rt_frame *F) {
 
     /* 6. Alignment dropdown */
     {
-        int al = CUI_CLAMP((int)cur_b->align, 0, 3);
+        int al = CUI_CLAMP((int)rt_cur_block(st)->align, 0, 3);
         cui_id apid = cui_make_id(ui, "al_pop") ^ 0xA119u;
         cui_popup *ap = cui__popup_get(ui, apid, false);
         bool open = ap && ap->open;
+        if (dis && open) { cui__popup_set(ui, apid, false); open = false; }
         if (rt_tb_icon_btn(ui, "align", "", open || al != 0, dis, "Text alignment", NULL)) {
             cui__popup_set(ui, apid, !open);
         }
@@ -2418,7 +2587,7 @@ static void rt_build_toolbar(rt_frame *F) {
             for (int k = 0; k < 4; k++) {
                 char aid[16];
                 snprintf(aid, sizeof aid, "al_%d", k);
-                if (rt_tb_icon_btn(ui, aid, "", k == al, false, anames[k], NULL)) {
+                if (rt_tb_icon_btn(ui, aid, "", k == al, dis, anames[k], NULL) && !dis) {
                     rt_begin_edit(F, 3); rt_set_block_align(st, (uint8_t)k); rt_commit(F);
                     cui__popup_set(ui, apid, false);
                     ui->focus = F->body_id;
@@ -2436,11 +2605,11 @@ static void rt_build_toolbar(rt_frame *F) {
     bool can_undo = !dis && st->undo_pos > 0;
     bool can_redo = !dis && st->undo_pos + 1 < st->undo_count;
     if (rt_tb_icon_btn(ui, "undo", CUI_ICON_UNDO_2, false, !can_undo, "Undo", "Ctrl Z")) {
-        if (rt_undo_step(ui, st, F->html, F->cap, false)) { F->res->changed = true; F->mutated = true; F->reveal = true; }
+        if (rt_undo_step(ui, st, F->html, F->cap, false, &F->res->refused)) { F->res->changed = true; F->mutated = true; F->reveal = true; }
         ui->focus = F->body_id;
     }
     if (rt_tb_icon_btn(ui, "redo", CUI_ICON_REDO_2, false, !can_redo, "Redo", "Ctrl Y")) {
-        if (rt_undo_step(ui, st, F->html, F->cap, true)) { F->res->changed = true; F->mutated = true; F->reveal = true; }
+        if (rt_undo_step(ui, st, F->html, F->cap, true, &F->res->refused)) { F->res->changed = true; F->mutated = true; F->reveal = true; }
         ui->focus = F->body_id;
     }
 
@@ -2458,11 +2627,17 @@ static void rt_build_toolbar(rt_frame *F) {
             if (!st->source_mode) {
                 /* re-parse any changes made in HTML source mode */
                 int n = (int)strlen(F->html);
+                uint64_t nh = rt_hash_bytes(F->html, n);
+                if (n != st->html_len || nh != st->html_hash) {
+                    rt_clear_undo(ui, st);
+                    st->doc_gen++;
+                }
                 rt_parse_html(ui, &st->doc, F->html, n);
                 st->caret = rt_pos_clamp(&st->doc, st->caret);
                 st->anchor = rt_pos_clamp(&st->doc, st->anchor);
                 st->html_len = n;
-                st->html_hash = rt_hash_bytes(F->html, n);
+                st->html_hash = nh;
+                F->mutated = true;
                 ui->focus = F->body_id;
             }
         }
@@ -2506,7 +2681,8 @@ static void rt_handle_pointer(rt_frame *F) {
     }
 
     /* scrollbar drag */
-    if (lr.pressed && F->over_vbar && F->max_sy > 0.5) {
+    bool press_edge = lr.hovered && ui->mpressed[CUI_MOUSE_LEFT];
+    if (press_edge && F->over_vbar && F->max_sy > 0.5) {
         float track_h = CUI_MAX(1.0f, F->br.h - 8.0f);
         float thumb_h = CUI_CLAMP(track_h * (F->br.h / (float)(F->br.h + F->max_sy)), 28.0f, track_h);
         float ty = F->br.y + 4.0f + (float)(st->sy / F->max_sy) * (track_h - thumb_h);
@@ -2527,7 +2703,7 @@ static void rt_handle_pointer(rt_frame *F) {
     }
 
     /* text click & drag */
-    if (lr.pressed && F->known) {
+    if (press_edge && F->known) {
         ui->focus = F->body_id;
         ui->caret_time = ui->time;
         int16_t hlink = -1;
@@ -2562,7 +2738,7 @@ static void rt_handle_pointer(rt_frame *F) {
     if (st->drag_unit > 0) {
         if (!ui->mdown[0]) {
             st->drag_unit = 0;
-        } else if (F->known) {
+        } else if (F->known && !press_edge) {
             rt_pos hit = rt_hit_doc(ui, &F->lay, &st->doc, ui->mx - F->br.x, ui->my - F->br.y + (float)st->sy, NULL);
             if (st->drag_unit == 1) {
                 st->caret = hit;
@@ -2682,8 +2858,8 @@ static void rt_handle_keys(rt_frame *F) {
         }
     }
 
-    /* Clipboard: Copy / Cut */
-    if (prim && (cui_key_pressed(ui, CUI_KEY_C) || (cui_key_pressed(ui, CUI_KEY_X) && !F->ro))) {
+    /* Clipboard: Copy / Cut (exclude Shift so Ctrl+Shift+X dispatches to Strikethrough) */
+    if (prim && !shift && (cui_key_pressed(ui, CUI_KEY_C) || (cui_key_pressed(ui, CUI_KEY_X) && !F->ro))) {
         rt_pos lo, hi; rt_sel_norm(st->caret, st->anchor, &lo, &hi);
         if (rt_pos_cmp(lo, hi) != 0) {
             char *plain = rt_extract_plain(ui, &st->doc, lo, hi, false);
@@ -2702,28 +2878,30 @@ static void rt_handle_keys(rt_frame *F) {
     if (!F->ro) {
         /* Undo / Redo */
         if (prim && cui_key_pressed(ui, CUI_KEY_Z)) {
-            if (rt_undo_step(ui, st, F->html, F->cap, shift)) { F->res->changed = true; F->mutated = true; F->reveal = true; }
-        } else if (prim && cui_key_pressed(ui, CUI_KEY_Y)) {
-            if (rt_undo_step(ui, st, F->html, F->cap, true)) { F->res->changed = true; F->mutated = true; F->reveal = true; }
+            if (rt_undo_step(ui, st, F->html, F->cap, shift, &F->res->refused)) { F->res->changed = true; F->mutated = true; F->reveal = true; }
+        } else if (prim && !shift && cui_key_pressed(ui, CUI_KEY_Y)) {
+            if (rt_undo_step(ui, st, F->html, F->cap, true, &F->res->refused)) { F->res->changed = true; F->mutated = true; F->reveal = true; }
         }
 
         /* Formatting shortcuts */
-        if (prim && cui_key_pressed(ui, CUI_KEY_B)) { rt_begin_edit(F, 3); rt_toggle_flag(st, RT_M_BOLD); rt_commit(F); }
-        if (prim && cui_key_pressed(ui, CUI_KEY_I)) { rt_begin_edit(F, 3); rt_toggle_flag(st, RT_M_ITALIC); rt_commit(F); }
-        if (prim && cui_key_pressed(ui, CUI_KEY_U)) { rt_begin_edit(F, 3); rt_toggle_flag(st, RT_M_UNDERLINE); rt_commit(F); }
+        if (prim && !shift && cui_key_pressed(ui, CUI_KEY_B)) { rt_begin_edit(F, 3); rt_toggle_flag(st, RT_M_BOLD); rt_commit(F); }
+        if (prim && !shift && cui_key_pressed(ui, CUI_KEY_I)) { rt_begin_edit(F, 3); rt_toggle_flag(st, RT_M_ITALIC); rt_commit(F); }
+        if (prim && !shift && cui_key_pressed(ui, CUI_KEY_U)) { rt_begin_edit(F, 3); rt_toggle_flag(st, RT_M_UNDERLINE); rt_commit(F); }
         if (prim && shift && cui_key_pressed(ui, CUI_KEY_X)) { rt_begin_edit(F, 3); rt_toggle_flag(st, RT_M_STRIKE); rt_commit(F); }
-        if (prim && cui_key_pressed(ui, CUI_KEY_E)) { rt_begin_edit(F, 3); rt_toggle_flag(st, RT_M_CODE); rt_commit(F); }
-        if (prim && cui_key_pressed(ui, CUI_KEY_K)) { F->open_link_req = true; }
+        if (prim && !shift && cui_key_pressed(ui, CUI_KEY_E)) { rt_begin_edit(F, 3); rt_toggle_flag(st, RT_M_CODE); rt_commit(F); }
+        if (prim && !shift && cui_key_pressed(ui, CUI_KEY_K)) { F->open_link_req = true; }
 
-        /* Paste */
+        /* Paste (Ctrl+Shift+V forces plain-text paste) */
         if (prim && cui_key_pressed(ui, CUI_KEY_V) && ui->platform.get_clipboard) {
             const char *clip = ui->platform.get_clipboard(ui->platform.user);
             if (clip && clip[0]) {
                 rt_begin_edit(F, 3);
-                if (st->clip_plain && st->clip_html && strcmp(clip, st->clip_plain) == 0)
+                if (!shift && st->clip_plain && st->clip_html && strcmp(clip, st->clip_plain) == 0) {
                     rt_insert_html_fragment(ui, st, st->clip_html);
-                else
+                } else {
+                    if (st->clip_plain && strcmp(clip, st->clip_plain) != 0) rt_clear_clip(ui, st);
                     rt_insert_text(ui, st, clip, (int)strlen(clip));
+                }
                 rt_commit(F);
             }
         }
@@ -2731,13 +2909,11 @@ static void rt_handle_keys(rt_frame *F) {
         /* Backspace / Delete / Enter / Tab / Text input */
         for (int rep = ui->kpressed[CUI_KEY_BACKSPACE]; rep > 0; rep--) {
             rt_begin_edit(F, 2);
-            rt_do_backspace(ui, st, word_mod);
-            rt_commit(F);
+            if (rt_do_backspace(ui, st, word_mod)) rt_commit(F);
         }
         for (int rep = ui->kpressed[CUI_KEY_DELETE]; rep > 0; rep--) {
             rt_begin_edit(F, 2);
-            rt_do_delete_fwd(ui, st, word_mod);
-            rt_commit(F);
+            if (rt_do_delete_fwd(ui, st, word_mod)) rt_commit(F);
         }
         for (int rep = ui->kpressed[CUI_KEY_ENTER]; rep > 0 && !prim; rep--) {
             rt_begin_edit(F, 3);
@@ -2806,19 +2982,34 @@ cui_rich_editor_result cui_rich_editor_ex(cui_ctx *ui, const char *id_str, char 
     F.link_pid = F.id ^ 0x521114Bu;
     F.ro = o->read_only;
 
+    int focus_start = ui->focus_count;
     rt_state *st = cui_state(ui, F.id ^ RT_SALT, sizeof *st);
     F.st = st;
     if (!st->init) {
         st->init = true;
         cui_state_on_free(ui, F.id ^ RT_SALT, rt_state_free);
         st->source_mode = o->show_source;
-        if (o->autofocus) ui->focus = F.body_id;
+        if (o->autofocus) {
+            if (st->source_mode) st->src_autofocus = true;
+            else ui->focus = F.body_id;
+        }
+    }
+    if (o->no_source_toggle && !o->show_source && st->source_mode) {
+        st->source_mode = false;
     }
 
     /* sync from external HTML buffer if changed */
     int cur_len = (int)strlen(html);
     uint64_t cur_hash = rt_hash_bytes(html, cur_len);
     if (!st->synced || cur_len != st->html_len || cur_hash != st->html_hash) {
+        if (st->synced) {
+            rt_clear_undo(ui, st);
+            rt_clear_clip(ui, st);
+            st->doc_gen++;
+            cui_popup *lp = cui__popup_get(ui, F.link_pid, false);
+            if (lp && lp->open) { cui__popup_set(ui, F.link_pid, false); st->link_focus = false; }
+            if (st->src_dirty) { st->src_epoch++; st->src_dirty = false; }
+        }
         rt_parse_html(ui, &st->doc, html, cur_len);
         st->caret = rt_pos_clamp(&st->doc, st->caret);
         st->anchor = rt_pos_clamp(&st->doc, st->anchor);
@@ -2839,7 +3030,10 @@ cui_rich_editor_result cui_rich_editor_ex(cui_ctx *ui, const char *id_str, char 
     float h_opt = o->height > 0 ? o->height : 360.0f;
     F.br = cui__prev_rect(ui, F.body_id);
     F.known = cui__has_prev_rect(ui, F.body_id) && F.br.w > 0;
-    if (!F.known && !st->source_mode) { ui->animating = true; F.br.w = 560; F.br.h = CUI_MAX(120.0f, h_opt - 44.0f); }
+    if (!F.known) {
+        F.br.w = 560; F.br.h = CUI_MAX(120.0f, h_opt - 44.0f);
+        if (!st->source_mode) ui->animating = true;
+    }
     F.view_h = CUI_MAX(40.0f, F.br.h);
 
     /* layout before input (for hit-testing and vertical motion) */
@@ -2870,29 +3064,41 @@ cui_rich_editor_result cui_rich_editor_ex(cui_ctx *ui, const char *id_str, char 
     cui__open(ui, outer);
 
     if (!o->no_toolbar) rt_build_toolbar(&F);
+    rt_build_link_popover(&F);
 
     if (st->source_mode) {
+        char src_id[32];
+        snprintf(src_id, sizeof src_id, "html_src_%u", st->src_epoch);
         cui_push_id(ui, id_str);
         cui_code_editor_opts co;
         memset(&co, 0, sizeof co);
         co.lang = "html";
         co.height = -1;
         co.read_only = F.ro;
+        co.autofocus = st->src_autofocus;
+        st->src_autofocus = false;
         co.placeholder = o->placeholder ? o->placeholder : "<p>Enter HTML...</p>";
-        cui_code_editor_result cr = cui_code_editor_ex(ui, "html_src", html, cap, &co);
+        cui_code_editor_result cr = cui_code_editor_ex(ui, src_id, html, cap, &co);
         cui_pop_id(ui);
         res.changed = cr.changed;
         res.refused = cr.refused;
         res.focused = cr.focused;
         if (cr.changed) {
             int n = (int)strlen(html);
+            st->src_dirty = true;
+            rt_clear_undo(ui, st);
+            rt_clear_clip(ui, st);
+            st->doc_gen++;
             rt_parse_html(ui, &st->doc, html, n);
+            st->caret = rt_pos_clamp(&st->doc, st->caret);
+            st->anchor = rt_pos_clamp(&st->doc, st->anchor);
             st->html_len = n;
             st->html_hash = rt_hash_bytes(html, n);
         }
     } else {
-        /* re-layout after mutations (typing or toolbar clicks) */
-        if (F.mutated) {
+        /* re-layout after mutations or mode switch (e.g. HTML source -> Visual) */
+        if (F.mutated || !F.lay.blocks) {
+            if (!F.known) ui->animating = true;
             rt_build_layout(ui, &st->doc, &fonts, F.br.w - 2 * RT_PAD_X - RT_BAR_W, &F.lay);
             F.max_sy = CUI_MAX(0.0, (double)F.lay.total_h - (double)F.view_h);
         }
@@ -2977,7 +3183,13 @@ cui_rich_editor_result cui_rich_editor_ex(cui_ctx *ui, const char *id_str, char 
         bdn->paint = rt_paint_body;
         bdn->paint_data = pd;
 
-        res.focused = F.focused;
+        res.focused = (ui->focus == F.body_id);
+    }
+
+    if (!res.focused && ui->focus != 0) {
+        for (int k = focus_start; k < ui->focus_count; k++) {
+            if (ui->focus_order[k].id == ui->focus) { res.focused = true; break; }
+        }
     }
 
     if (F.focused) cui__focus_ring(ui, outer, ui->focus_visible ? 1.0f : 0.0f);

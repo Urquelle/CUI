@@ -15143,6 +15143,8 @@ typedef struct {
     bool read_only;
     bool no_toolbar;
     bool show_source;
+    bool no_source_toggle;
+    bool autofocus;
     cui_rich_editor_result r;
 } rt_test_ctx;
 
@@ -15152,6 +15154,7 @@ static void build_rt_test(cui_ctx *ui, void *u) {
         c->r = cui_rich_editor(ui, "rt", c->html, c->cap ? c->cap : sizeof c->html,
                                .height = 320, .read_only = c->read_only,
                                .no_toolbar = c->no_toolbar, .show_source = c->show_source,
+                               .no_source_toggle = c->no_source_toggle, .autofocus = c->autofocus,
                                .placeholder = "Type here...");
     }
 }
@@ -15239,19 +15242,323 @@ static void test_rich_editor(void) {
     CHECK(strcmp(c.html, "<p>Short</p>") == 0 && !c.r.changed);
     c.read_only = false;
 
-    /* source mode renders with HTML syntax highlighting */
+    /* source mode renders with HTML syntax highlighting, autofocuses, and switches cleanly to Visual */
     cui_destroy(ui);
     ui = new_ctx();
     memset(&c, 0, sizeof c);
     c.show_source = true;
+    c.autofocus = true;
     snprintf(c.html, sizeof c.html, "<!-- comment -->\n<p class=\"x\">Hello &amp; world</p>");
     run(ui, build_rt_test, &c, 3);
-    CHECK(c.r.source_mode);
+    CHECK(c.r.source_mode && c.r.focused);
+    /* click the Visual toolbar button: must build layout and switch without crashing */
+    {
+        cui_push_id(ui, "rt");
+        cui_push_id(ui, "#tb");
+        cui_id vis_id = cui_make_id(ui, "Visual");
+        cui_pop_id(ui);
+        cui_pop_id(ui);
+        cui_rect vr = rect_of(ui, vis_id);
+        CHECK(vr.w > 0);
+        click_at(ui, build_rt_test, &c, vr.x + vr.w * 0.5f, vr.y + vr.h * 0.5f);
+        CHECK(!c.r.source_mode && c.r.block_count == 1);
+    }
 
-    /* malformed & edge-case HTML must never crash */
-    c.show_source = false;
+    /* no_source_toggle restores visual mode when show_source is false */
     cui_destroy(ui);
     ui = new_ctx();
+    memset(&c, 0, sizeof c);
+    c.show_source = true;
+    snprintf(c.html, sizeof c.html, "<p>Back to visual</p>");
+    run(ui, build_rt_test, &c, 2);
+    CHECK(c.r.source_mode);
+    c.show_source = false;
+    c.no_source_toggle = true;
+    run(ui, build_rt_test, &c, 2);
+    CHECK(!c.r.source_mode);
+
+    /* Ctrl+Shift+X applies strikethrough instead of cutting */
+    cui_destroy(ui);
+    ui = new_ctx();
+    memset(&c, 0, sizeof c);
+    c.autofocus = true;
+    snprintf(c.html, sizeof c.html, "<p>Strike me</p>");
+    run(ui, build_rt_test, &c, 3);
+    key(ui, build_rt_test, &c, CUI_KEY_A, CUI_MOD_PRIMARY);
+    key(ui, build_rt_test, &c, CUI_KEY_X, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+    CHECK(strcmp(c.html, "<p><s>Strike me</s></p>") == 0);
+
+    /* no-op backspace/delete/collapsed toggle must not report changed */
+    snprintf(c.html, sizeof c.html, "<p>Hi</p>");
+    run(ui, build_rt_test, &c, 2);
+    key(ui, build_rt_test, &c, CUI_KEY_HOME, CUI_MOD_PRIMARY);
+    key(ui, build_rt_test, &c, CUI_KEY_BACKSPACE, 0);
+    CHECK(!c.r.changed && strcmp(c.html, "<p>Hi</p>") == 0);
+    key(ui, build_rt_test, &c, CUI_KEY_END, CUI_MOD_PRIMARY);
+    key(ui, build_rt_test, &c, CUI_KEY_DELETE, 0);
+    CHECK(!c.r.changed && strcmp(c.html, "<p>Hi</p>") == 0);
+    key(ui, build_rt_test, &c, CUI_KEY_B, CUI_MOD_PRIMARY);
+    CHECK(!c.r.changed && strcmp(c.html, "<p>Hi</p>") == 0);
+
+    /* coalesced typing refusal rolls back to current buffer (not start of typing run) and preserves redo */
+    cui_destroy(ui);
+    ui = new_ctx();
+    memset(&c, 0, sizeof c);
+    c.autofocus = true;
+    c.cap = 10; /* "<p>ab</p>" is 9 bytes + NUL; adding 'c' overflows */
+    run(ui, build_rt_test, &c, 3);
+    type(ui, build_rt_test, &c, "a");
+    CHECK(strcmp(c.html, "<p>a</p>") == 0 && !c.r.refused);
+    type(ui, build_rt_test, &c, "b");
+    CHECK(strcmp(c.html, "<p>ab</p>") == 0 && !c.r.refused);
+    type(ui, build_rt_test, &c, "c");
+    CHECK(c.r.refused && strcmp(c.html, "<p>ab</p>") == 0);
+    key(ui, build_rt_test, &c, CUI_KEY_BACKSPACE, 0);
+    CHECK(strcmp(c.html, "<p>a</p>") == 0);
+    /* after undo, a refused paste must keep redo intact */
+    c.cap = 32;
+    snprintf(c.html, sizeof c.html, "<p>One</p>");
+    run(ui, build_rt_test, &c, 2);
+    key(ui, build_rt_test, &c, CUI_KEY_END, CUI_MOD_PRIMARY);
+    type(ui, build_rt_test, &c, " Two");
+    CHECK(strcmp(c.html, "<p>One Two</p>") == 0);
+    key(ui, build_rt_test, &c, CUI_KEY_Z, CUI_MOD_PRIMARY);
+    CHECK(strcmp(c.html, "<p>One</p>") == 0);
+    cui_set_clipboard_text(ui, "this string is much longer than thirty-two bytes");
+    key(ui, build_rt_test, &c, CUI_KEY_V, CUI_MOD_PRIMARY);
+    CHECK(c.r.refused && strcmp(c.html, "<p>One</p>") == 0);
+    key(ui, build_rt_test, &c, CUI_KEY_Y, CUI_MOD_PRIMARY);
+    CHECK(strcmp(c.html, "<p>One Two</p>") == 0);
+    /* shrinking capacity refuses undo instead of silently truncating or moving undo_pos */
+    c.cap = 8; /* "<p>One</p>" (10 B) does not fit */
+    snprintf(c.html, 8, "x");
+    /* test directly by making a short buffer from a longer undo entry */
+    cui_destroy(ui);
+    ui = new_ctx();
+    memset(&c, 0, sizeof c);
+    c.autofocus = true;
+    snprintf(c.html, sizeof c.html, "<p>LongerText</p>");
+    run(ui, build_rt_test, &c, 2);
+    key(ui, build_rt_test, &c, CUI_KEY_A, CUI_MOD_PRIMARY);
+    key(ui, build_rt_test, &c, CUI_KEY_BACKSPACE, 0);
+    CHECK(strcmp(c.html, "") == 0);
+    c.cap = 8;
+    key(ui, build_rt_test, &c, CUI_KEY_Z, CUI_MOD_PRIMARY);
+    CHECK(c.r.refused && strcmp(c.html, "") == 0);
+    c.cap = sizeof c.html;
+    key(ui, build_rt_test, &c, CUI_KEY_Z, CUI_MOD_PRIMARY);
+    CHECK(strcmp(c.html, "<p>LongerText</p>") == 0);
+
+    /* external HTML replacement clears visual undo history and clamps caret to UTF-8 boundaries */
+    cui_destroy(ui);
+    ui = new_ctx();
+    memset(&c, 0, sizeof c);
+    c.autofocus = true;
+    snprintf(c.html, sizeof c.html, "<p>ab</p>");
+    run(ui, build_rt_test, &c, 2);
+    key(ui, build_rt_test, &c, CUI_KEY_HOME, CUI_MOD_PRIMARY);
+    key(ui, build_rt_test, &c, CUI_KEY_RIGHT, 0); /* offset 1 (after 'a') */
+    snprintf(c.html, sizeof c.html, "<p>\xc3\xa9</p>"); /* 'é' is 2 bytes; offset 1 is mid-char */
+    run(ui, build_rt_test, &c, 2);
+    type(ui, build_rt_test, &c, "X");
+    CHECK(strcmp(c.html, "<p>X\xc3\xa9</p>") == 0);
+    /* external replace reconciles undo history */
+    snprintf(c.html, sizeof c.html, "<p>NewDoc</p>");
+    run(ui, build_rt_test, &c, 2);
+    key(ui, build_rt_test, &c, CUI_KEY_Z, CUI_MOD_PRIMARY);
+    CHECK(strcmp(c.html, "<p>NewDoc</p>") == 0);
+
+    /* HTML parsing fixes: unquoted attr slash, nested span color, <pre><code>\n, significant spaces, overflowed lists/inline */
+    cui_destroy(ui);
+    ui = new_ctx();
+    memset(&c, 0, sizeof c);
+    c.autofocus = true;
+    snprintf(c.html, sizeof c.html,
+             "<p><a href=https://example.com/path>link</a> "
+             "<span style=\"color:#ff0000\">A<span style=\"color:#0000ff\">B</span>C</span></p>\n"
+             "<pre><code>\nfirst</code></pre>");
+    run(ui, build_rt_test, &c, 2);
+    key(ui, build_rt_test, &c, CUI_KEY_HOME, CUI_MOD_PRIMARY);
+    type(ui, build_rt_test, &c, "!");
+    CHECK(strstr(c.html, "href=\"https://example.com/path\"") != NULL);
+    CHECK(strstr(c.html, "color: #0000ff\">B</span>") != NULL);
+    CHECK(strstr(c.html, "<pre><code>\nfirst</code></pre>") != NULL);
+
+    /* significant spaces survive serialize + undo/redo reparse */
+    snprintf(c.html, sizeof c.html, "");
+    run(ui, build_rt_test, &c, 2);
+    type(ui, build_rt_test, &c, " a  b ");
+    CHECK(strstr(c.html, "&nbsp;") != NULL);
+    char saved_sp[256];
+    snprintf(saved_sp, sizeof saved_sp, "%s", c.html);
+    key(ui, build_rt_test, &c, CUI_KEY_Z, CUI_MOD_PRIMARY);
+    key(ui, build_rt_test, &c, CUI_KEY_Y, CUI_MOD_PRIMARY);
+    CHECK(strcmp(c.html, saved_sp) == 0 && c.r.char_count == 6);
+
+    /* rgb() digit overflow saturation, >16 nested lists, >64 inline opens */
+    snprintf(c.html, sizeof c.html,
+             "<p><span style=\"color:rgb(9999999999,0,0)\">R</span></p>");
+    run(ui, build_rt_test, &c, 2);
+    key(ui, build_rt_test, &c, CUI_KEY_END, CUI_MOD_PRIMARY);
+    type(ui, build_rt_test, &c, "!");
+    CHECK(strstr(c.html, "color: #ff0000\">R!</span>") != NULL);
+
+    {
+        char deep_list[1024];
+        deep_list[0] = 0;
+        for (int k = 0; k < 15; k++) strcat(deep_list, "<ol>");
+        strcat(deep_list, "<ul><ol></ol><li>x</li></ul>");
+        snprintf(c.html, sizeof c.html, "%s", deep_list);
+        run(ui, build_rt_test, &c, 2);
+        key(ui, build_rt_test, &c, CUI_KEY_END, CUI_MOD_PRIMARY);
+        type(ui, build_rt_test, &c, "!");
+        CHECK(strstr(c.html, "<ul>") != NULL && strstr(c.html, "<li>x!</li>") != NULL);
+    }
+    {
+        char deep_em[1024];
+        deep_em[0] = 0;
+        for (int k = 0; k < 64; k++) strcat(deep_em, "<em>");
+        strcat(deep_em, "<b>a</b>c");
+        snprintf(c.html, sizeof c.html, "<p>%s</p>", deep_em);
+        run(ui, build_rt_test, &c, 2);
+        key(ui, build_rt_test, &c, CUI_KEY_END, CUI_MOD_PRIMARY);
+        type(ui, build_rt_test, &c, "!");
+        CHECK(strstr(c.html, "<strong>") == NULL);
+    }
+
+    /* Ctrl+K link popover works with no_toolbar, reports focused=true, retargets existing link, and respects read_only/external replace */
+    cui_destroy(ui);
+    ui = new_ctx();
+    memset(&c, 0, sizeof c);
+    c.autofocus = true;
+    c.no_toolbar = true;
+    snprintf(c.html, sizeof c.html, "<p>Click here</p>");
+    run(ui, build_rt_test, &c, 3);
+    key(ui, build_rt_test, &c, CUI_KEY_A, CUI_MOD_PRIMARY);
+    key(ui, build_rt_test, &c, CUI_KEY_K, CUI_MOD_PRIMARY);
+    run(ui, build_rt_test, &c, 2);
+    CHECK(c.r.focused);
+    type(ui, build_rt_test, &c, "https://cui.dev");
+    key(ui, build_rt_test, &c, CUI_KEY_ENTER, 0);
+    CHECK(strcmp(c.html, "<p><a href=\"https://cui.dev\">Click here</a></p>") == 0);
+    /* retarget existing link when caret is inside it (no URL text inserted) */
+    key(ui, build_rt_test, &c, CUI_KEY_HOME, CUI_MOD_PRIMARY);
+    key(ui, build_rt_test, &c, CUI_KEY_RIGHT, 0);
+    key(ui, build_rt_test, &c, CUI_KEY_K, CUI_MOD_PRIMARY);
+    run(ui, build_rt_test, &c, 2);
+    type(ui, build_rt_test, &c, "https://example.org");
+    key(ui, build_rt_test, &c, CUI_KEY_ENTER, 0);
+    CHECK(strcmp(c.html, "<p><a href=\"https://example.org\">Click here</a></p>") == 0);
+    /* read-only transition closes already-open link popover and blocks commit */
+    key(ui, build_rt_test, &c, CUI_KEY_K, CUI_MOD_PRIMARY);
+    run(ui, build_rt_test, &c, 2);
+    c.read_only = true;
+    run(ui, build_rt_test, &c, 1);
+    type(ui, build_rt_test, &c, "https://blocked.test");
+    key(ui, build_rt_test, &c, CUI_KEY_ENTER, 0);
+    CHECK(strcmp(c.html, "<p><a href=\"https://example.org\">Click here</a></p>") == 0);
+    c.read_only = false;
+    run(ui, build_rt_test, &c, 2);
+    /* external replace invalidates open link popover */
+    key(ui, build_rt_test, &c, CUI_KEY_K, CUI_MOD_PRIMARY);
+    run(ui, build_rt_test, &c, 2);
+    snprintf(c.html, sizeof c.html, "<p>Replaced</p>");
+    run(ui, build_rt_test, &c, 1);
+    key(ui, build_rt_test, &c, CUI_KEY_ENTER, 0);
+    CHECK(strcmp(c.html, "<p>Replaced</p>") == 0);
+
+    /* rich paste into empty paragraph preserves heading block kind */
+    cui_destroy(ui);
+    ui = new_ctx();
+    memset(&c, 0, sizeof c);
+    c.autofocus = true;
+    snprintf(c.html, sizeof c.html, "<h1>Big Heading</h1>\n<p></p>");
+    run(ui, build_rt_test, &c, 2);
+    key(ui, build_rt_test, &c, CUI_KEY_HOME, CUI_MOD_PRIMARY);
+    key(ui, build_rt_test, &c, CUI_KEY_END, CUI_MOD_SHIFT);
+    key(ui, build_rt_test, &c, CUI_KEY_C, CUI_MOD_PRIMARY);
+    key(ui, build_rt_test, &c, CUI_KEY_END, CUI_MOD_PRIMARY);
+    key(ui, build_rt_test, &c, CUI_KEY_V, CUI_MOD_PRIMARY);
+    CHECK(strcmp(c.html, "<h1>Big Heading</h1>\n<h1>Big Heading</h1>") == 0);
+
+    /* toolbar HR insertion on a 16-block document must not use a stale block pointer */
+    cui_destroy(ui);
+    ui = new_ctx();
+    memset(&c, 0, sizeof c);
+    c.autofocus = true;
+    c.html[0] = 0;
+    for (int k = 0; k < 16; k++) strcat(c.html, "<p>Line</p>\n");
+    run(ui, build_rt_test, &c, 3);
+    {
+        cui_push_id(ui, "rt");
+        cui_push_id(ui, "#tb");
+        cui_id hr_id = cui_make_id(ui, "hr");
+        cui_pop_id(ui);
+        cui_pop_id(ui);
+        cui_rect hrr = rect_of(ui, hr_id);
+        CHECK(hrr.w > 0);
+        click_at(ui, build_rt_test, &c, hrr.x + hrr.w * 0.5f, hrr.y + hrr.h * 0.5f);
+        CHECK(strstr(c.html, "<hr>") != NULL && c.r.block_count == 18);
+    }
+
+    /* pointer drag selection extends across frames instead of resetting every frame */
+    cui_destroy(ui);
+    ui = new_ctx();
+    memset(&c, 0, sizeof c);
+    snprintf(c.html, sizeof c.html, "<p>DragSelectTest</p>");
+    run(ui, build_rt_test, &c, 3);
+    er = rect_of(ui, cui_make_id(ui, "rt"));
+    cui_input_mouse_move(ui, er.x + 22, er.y + 62);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    run(ui, build_rt_test, &c, 1);
+    cui_input_mouse_move(ui, er.x + 120, er.y + 62);
+    run(ui, build_rt_test, &c, 2);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    run(ui, build_rt_test, &c, 1);
+    key(ui, build_rt_test, &c, CUI_KEY_BACKSPACE, 0);
+    CHECK(strlen(c.html) < strlen("<p>DragSelectTest</p>"));
+
+    /* HTML/XML syntax highlighting: multiline tag/attr/comment state and leading-space text */
+    {
+        cui_color kw = cui_oklch(0.52f, 0.20f, 305, 1);
+        cui_color ty = cui_oklch(0.52f, 0.11f, 200, 1);
+        cui_color sc = cui_oklch(0.52f, 0.14f, 150, 1);
+        CHECK(code_has("html", "<item\n  name=\"val\">", ty));
+        CHECK(code_has("html", "<item\n  name=\"val\">", sc));
+        CHECK(code_has("html", "<a title=\"line1\nline2\">", sc));
+        CHECK(!code_has("html", "<!-- a\n<p> -->", kw));
+        /* leading space before visible text must not hide "Hello" in cui_code_block */
+        cui_ctx *cb1 = new_ctx(), *cb2 = new_ctx();
+        const char *h1 = "<p> </p>", *h2 = "<p> Hello</p>";
+        cui_begin_frame(cb1, 0.016f); cui_code_block(cb1, "c1", h1, .lang = "html", .no_header = true); cui_end_frame(cb1);
+        cui_begin_frame(cb2, 0.016f); cui_code_block(cb2, "c2", h2, .lang = "html", .no_header = true); cui_end_frame(cb2);
+        CHECK(cui_get_draw_data(cb2)->vertex_count > cui_get_draw_data(cb1)->vertex_count);
+        cui_destroy(cb1); cui_destroy(cb2);
+    }
+
+    /* source mode undo enforces whole-edit capacity guarantee instead of truncating */
+    cui_destroy(ui);
+    ui = new_ctx();
+    memset(&c, 0, sizeof c);
+    c.show_source = true;
+    c.autofocus = true;
+    snprintf(c.html, sizeof c.html, "<p>LongSourceText</p>");
+    run(ui, build_rt_test, &c, 3);
+    key(ui, build_rt_test, &c, CUI_KEY_A, CUI_MOD_PRIMARY);
+    key(ui, build_rt_test, &c, CUI_KEY_BACKSPACE, 0);
+    CHECK(strcmp(c.html, "") == 0);
+    c.cap = 8;
+    key(ui, build_rt_test, &c, CUI_KEY_Z, CUI_MOD_PRIMARY);
+    CHECK(c.r.refused && !c.r.changed && strcmp(c.html, "") == 0);
+    c.cap = sizeof c.html;
+    key(ui, build_rt_test, &c, CUI_KEY_Z, CUI_MOD_PRIMARY);
+    CHECK(c.r.changed && strcmp(c.html, "<p>LongSourceText</p>") == 0);
+
+    /* malformed & edge-case HTML must never crash (including overwide alternating marks & justified text) */
+    cui_destroy(ui);
+    ui = new_ctx();
+    memset(&c, 0, sizeof c);
+    c.show_source = false;
     static const char *const edge_html[] = {
         "", "   \n\t  ", "plain text without tags",
         "<h1>unclosed <strong><em><u><s><code><a href=\"x\">nested",
@@ -15261,6 +15568,8 @@ static void test_rich_editor(void) {
         "<span style=\"color: #f0a; font-weight: bold; font-style: italic; text-decoration: underline line-through\">Styled</span>",
         "<p>&amp; &lt; &gt; &quot; &#39; &#65; &#x1F600; &unknown; &;</p>",
         "<hr><hr><p></p><ul><li></li></ul><ol><li>1</li></ol>",
+        "<p style=\"text-align: justify\">One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty.</p>",
+        "<p><b>A</b>B<b>C</b>D<b>E</b>F<b>G</b>H<b>I</b>J<b>K</b>L<b>M</b>N<b>O</b>P<b>Q</b>R<b>S</b>T<b>U</b>V<b>W</b>X<b>Y</b>Z<b>A</b>B<b>C</b>D<b>E</b>F<b>G</b>H<b>I</b>J<b>K</b>L<b>M</b>N<b>O</b>P<b>Q</b>R<b>S</b>T<b>U</b>V<b>W</b>X<b>Y</b>Z</p>",
         "\xff\xfe<p>bad \xc3 utf8</p>",
     };
     for (int k = 0; k < (int)(sizeof edge_html / sizeof edge_html[0]); k++) {

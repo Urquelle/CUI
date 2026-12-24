@@ -936,7 +936,9 @@ You own the HTML string and its capacity, NUL terminated and edited in place. Ch
 
 The toolbar provides a block-style menu (Paragraph, Headings 1–3, Blockquote, Code block), inline formatting toggles (Bold, Italic, Underline, Strikethrough, Inline code), a theme-aware text color palette, a link popover, bulleted and numbered lists, horizontal rule, alignment, undo/redo, and a Visual / HTML source toggle (`cui_code_editor` with `.lang = "html"`). Pass `.no_toolbar = true` or `.no_source_toggle = true` to hide them, `.show_source = true` to start in HTML source view, or `.read_only = true` to allow selection, copying and link clicks without editing.
 
-Mouse: click places the caret, Shift+click extends, drag selects across blocks, double-click selects a word, triple-click selects a block, and Ctrl+Click (or Click when `read_only`) on a link reports its URL in `r.clicked_link`. Keyboard: arrows, Ctrl+Left/Right by word, Up/Down keeping column, Home/End, Ctrl+Home/End, Page Up/Down, Ctrl+A/C/X/V (with in-app rich formatting preserved), Ctrl+Z / Ctrl+Y, Ctrl+B/I/U, Ctrl+Shift+X (strikethrough), Ctrl+E (inline code), Ctrl+K (link popover), Enter (split block / exit empty list or quote) and Shift+Enter (`<br>`).
+Mouse: click places the caret, Shift+click extends, drag selects across blocks, double-click selects a word, triple-click selects a block, and Ctrl+Click (or Click when `read_only`) on a link reports its URL in `r.clicked_link`. Keyboard: arrows, Ctrl+Left/Right by word, Up/Down keeping column, Home/End, Ctrl+Home/End, Page Up/Down, Ctrl+A/C/X/V (rich formatting preserved within the same editor instance; Ctrl+Shift+V pastes plain text), Ctrl+Z / Ctrl+Y, Ctrl+B/I/U, Ctrl+Shift+X (strikethrough), Ctrl+E (inline code), Ctrl+K (link popover), Enter (split block / exit empty list or quote) and Shift+Enter (`<br>`).
+
+Validate `r.clicked_link` before passing it to a URL opener, and sanitize the HTML output if you render it in a browser or untrusted viewer.
 
 ### Diff viewer
 

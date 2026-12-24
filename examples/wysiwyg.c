@@ -16,7 +16,7 @@ static const char *const doc_templates[] = {
     "<p>Edit this document visually on the left &mdash; every change serializes into clean semantic <strong>HTML</strong> in real time. "
     "Try <em>italics</em>, <u>underline</u>, <s>strikethrough</s>, <code>inline code</code>, "
     "<span data-tone=\"info\" style=\"color: #2563eb\">theme colors</span> and "
-    "<a href=\"https://github.com/yappologistic/CUI\">clickable links</a> (Ctrl+Click to open).</p>\n"
+    "<a href=\"https://github.com/yappologistic/CUI\">clickable links</a> (Ctrl+Click to show URL).</p>\n"
     "<h2>What works out of the box</h2>\n"
     "<ul>\n"
     "  <li><strong>Block styles:</strong> Paragraphs, Headings 1&ndash;3, Blockquotes, Code blocks and Horizontal rules</li>\n"
@@ -56,6 +56,9 @@ static const char *const doc_templates[] = {
 typedef struct {
     char html[DOC_CAP];
     int active_doc;
+    unsigned doc_epoch;
+    unsigned src_epoch;
+    bool src_dirty;
     bool split_html;
     bool read_only;
     bool dark;
@@ -64,6 +67,9 @@ typedef struct {
 
 static void load_template(wysiwyg_app *a, int idx) {
     a->active_doc = idx;
+    a->doc_epoch++;
+    a->src_epoch++;
+    a->src_dirty = false;
     snprintf(a->html, sizeof a->html, "%s", doc_templates[idx]);
 }
 
@@ -97,12 +103,17 @@ static void frame(cui_ctx *ui, void *user) {
         /* Workspace */
         cui_rich_editor_result res;
         memset(&res, 0, sizeof res);
+        cui_code_editor_result src_res;
+        memset(&src_res, 0, sizeof src_res);
+        char doc_id[32], src_id[32];
+        snprintf(doc_id, sizeof doc_id, "doc_%u", a->doc_epoch);
+        snprintf(src_id, sizeof src_id, "live_html_%u", a->src_epoch);
 
         cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 16, .gap = 10) {
             if (a->split_html) {
                 cui_split(ui, "main_split", &a->split_ratio, .min_first = 300, .min_second = 260) {
                     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad_right = 8) {
-                        res = cui_rich_editor(ui, "doc", a->html, sizeof a->html,
+                        res = cui_rich_editor(ui, doc_id, a->html, sizeof a->html,
                                               .height = -1, .read_only = a->read_only,
                                               .no_source_toggle = true,
                                               .placeholder = "Start writing formatted HTML...");
@@ -115,17 +126,23 @@ static void frame(cui_ctx *ui, void *user) {
                             cui_spacer(ui);
                             cui_badge(ui, "Two-way sync", .tone = CUI_TONE_INFO);
                         }
-                        cui_code_editor(ui, "live_html", a->html, sizeof a->html,
-                                        .lang = "html", .height = -1, .read_only = a->read_only,
-                                        .placeholder = "<p>HTML source...</p>");
+                        src_res = cui_code_editor(ui, src_id, a->html, sizeof a->html,
+                                                  .lang = "html", .height = -1, .read_only = a->read_only,
+                                                  .placeholder = "<p>HTML source...</p>");
                     }
                 }
             } else {
-                res = cui_rich_editor(ui, "doc", a->html, sizeof a->html,
+                res = cui_rich_editor(ui, doc_id, a->html, sizeof a->html,
                                       .height = -1, .read_only = a->read_only,
                                       .autofocus = true,
                                       .placeholder = "Start writing formatted HTML...");
             }
+        }
+
+        if (src_res.changed) a->src_dirty = true;
+        if (res.changed && a->src_dirty) {
+            a->src_epoch++;
+            a->src_dirty = false;
         }
 
         if (res.clicked_link) {
@@ -133,7 +150,7 @@ static void frame(cui_ctx *ui, void *user) {
             snprintf(msg, sizeof msg, "Link clicked: %s", res.clicked_link);
             cui_toast(ui, msg, .tone = CUI_TONE_INFO);
         }
-        if (res.refused) {
+        if (res.refused || src_res.refused) {
             cui_toast(ui, "Document buffer is full", .tone = CUI_TONE_WARNING);
         }
 

@@ -944,7 +944,9 @@ typedef struct {
 typedef struct { int start, len; uint8_t kind; } cui__tok;
 #define CUI__TK_COUNT 10   /* token kinds; colors from cui__syntax_colors */
 cui__lang cui__lang_for(const char *lang);
-/* Tokenize one line. *in_block carries an open block comment between lines. */
+/* Tokenize one line. *in_block carries an open block comment between lines;
+ * cui__tokenize_ex carries richer multi-line lexical state (comments, markup tags & quoted attrs). */
+int cui__tokenize_ex(const cui__lang *L, bool json, const char *s, int n, int *state, cui__tok *out, int cap);
 int cui__tokenize(const cui__lang *L, bool json, const char *s, int n, bool *in_block, cui__tok *out, int cap);
 /* The same, by language name as the code block takes it ("c", "py", "json"...). */
 int cui__tokenize_lang(const char *lang, const char *s, int n, bool *in_block, cui__tok *out, int cap);
