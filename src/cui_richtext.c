@@ -533,7 +533,8 @@ static void rt_parse_html(cui_ctx *ui, rt_doc *d, const char *html, int n) {
 
     int i = 0;
     while (i < n) {
-        if (html[i] == '<') {
+        if (html[i] == '<' && (cui__markup_tag_open(html, n, i) ||
+                               (i + 1 < n && (html[i + 1] == '!' || html[i + 1] == '?')))) {
             /* comment */
             if (i + 3 < n && html[i + 1] == '!' && html[i + 2] == '-' && html[i + 3] == '-') {
                 i += 4;
@@ -728,7 +729,7 @@ static void rt_parse_html(cui_ctx *ui, rt_doc *d, const char *html, int n) {
                 pre_skip_nl = false;
                 i++;
             } else {
-                int st = i;
+                int st = i++;
                 while (i < n && html[i] != '<' && html[i] != '&' && html[i] != '\r') i++;
                 rt_block_insert(ui, &d->blocks[cur_blk], d->blocks[cur_blk].len, html + st, i - st, rt_mark_default());
                 pre_skip_nl = false;
@@ -758,7 +759,7 @@ static void rt_parse_html(cui_ctx *ui, rt_doc *d, const char *html, int n) {
             i += rt_decode_entity(html, n, i, dec, &dl);
             rt_block_insert(ui, &d->blocks[cur_blk], d->blocks[cur_blk].len, dec, dl, cur);
         } else {
-            int st = i;
+            int st = i++;
             while (i < n && html[i] != '<' && html[i] != '&' && !rt_ws((unsigned char)html[i])) i++;
             rt_block_insert(ui, &d->blocks[cur_blk], d->blocks[cur_blk].len, html + st, i - st, cur);
         }
@@ -2654,6 +2655,7 @@ static void rt_build_toolbar(rt_frame *F) {
                 rt_parse_html(ui, &st->doc, F->html, n);
                 st->caret = rt_pos_clamp(&st->doc, st->caret);
                 st->anchor = rt_pos_clamp(&st->doc, st->anchor);
+                st->has_active_mark = false;
                 st->html_len = n;
                 st->html_hash = nh;
                 F->mutated = true;
@@ -3111,6 +3113,7 @@ cui_rich_editor_result cui_rich_editor_ex(cui_ctx *ui, const char *id_str, char 
             rt_parse_html(ui, &st->doc, html, n);
             st->caret = rt_pos_clamp(&st->doc, st->caret);
             st->anchor = rt_pos_clamp(&st->doc, st->anchor);
+            st->has_active_mark = false;
             st->html_len = n;
             st->html_hash = rt_hash_bytes(html, n);
         }

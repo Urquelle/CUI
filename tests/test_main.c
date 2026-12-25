@@ -13276,6 +13276,8 @@ static void test_sql_colors(void) {
     CHECK(code_has("sql", "/* a */ SELECT", kw));
     CHECK(code_has("c", "if x", kw));
     CHECK(!code_has("c", "IF x", kw));                          /* C keeps its case */
+    CHECK(!code_has("c", "/*/\nif (x)\n*/", kw));               /* overlapping opener/closer stays in comment */
+    CHECK(code_has("c", "/**/\nif (x)", kw));                   /* empty block comment closes on same line */
 }
 
 /* ---- calendar: months and years ---- */
@@ -15575,6 +15577,98 @@ static void test_rich_editor(void) {
         CHECK(cui_get_draw_data(cb2)->vertex_count > cui_get_draw_data(cb1)->vertex_count);
         cui_destroy(cb1); cui_destroy(cb2);
     }
+
+    /* literal '<' that does not open a tag stays text in normal HTML and <pre>, while comments/PI stay hidden */
+    cui_destroy(ui);
+    ui = new_ctx();
+    memset(&c, 0, sizeof c);
+    c.autofocus = true;
+    snprintf(c.html, sizeof c.html,
+             "<!DOCTYPE html><?xml version=\"1.0\"?><p>a < b and 1<2<!-- note --> and x<</p>\n"
+             "<pre>if (a < b && c<1) return;</pre>");
+    run(ui, build_rt_test, &c, 3);
+    key(ui, build_rt_test, &c, CUI_KEY_END, CUI_MOD_PRIMARY);
+    type(ui, build_rt_test, &c, "!");
+    CHECK(strstr(c.html, "<p>a &lt; b and 1&lt;2 and x&lt;</p>") != NULL);
+    CHECK(strstr(c.html, "note") == NULL);
+    CHECK(strstr(c.html, "<pre><code>if (a &lt; b &amp;&amp; c&lt;1) return;!</code></pre>") != NULL);
+
+    /* toggling HTML -> Visual clears stale active_mark.link after doc.links rebuild */
+    cui_destroy(ui);
+    ui = new_ctx();
+    memset(&c, 0, sizeof c);
+    c.autofocus = true;
+    snprintf(c.html, sizeof c.html, "<p><a href=\"https://a.example\">Click here</a></p>");
+    run(ui, build_rt_test, &c, 3);
+    key(ui, build_rt_test, &c, CUI_KEY_HOME, CUI_MOD_PRIMARY);
+    key(ui, build_rt_test, &c, CUI_KEY_RIGHT, 0);
+    key(ui, build_rt_test, &c, CUI_KEY_K, CUI_MOD_PRIMARY);
+    run(ui, build_rt_test, &c, 2);
+    type(ui, build_rt_test, &c, "https://b.example");
+    key(ui, build_rt_test, &c, CUI_KEY_ENTER, 0);
+    type(ui, build_rt_test, &c, "X");
+    CHECK(strcmp(c.html, "<p><a href=\"https://b.example\">CXlick here</a></p>") == 0);
+    {
+        cui_push_id(ui, "rt");
+        cui_push_id(ui, "#tb");
+        cui_id html_btn = cui_make_id(ui, "HTML");
+        cui_pop_id(ui);
+        cui_pop_id(ui);
+        cui_rect r = rect_of(ui, html_btn);
+        CHECK(r.w > 0);
+        click_at(ui, build_rt_test, &c, r.x + r.w * 0.5f, r.y + r.h * 0.5f);
+        CHECK(c.r.source_mode);
+        run(ui, build_rt_test, &c, 1);
+        cui_push_id(ui, "rt");
+        cui_push_id(ui, "#tb");
+        cui_id vis_btn = cui_make_id(ui, "Visual");
+        cui_pop_id(ui);
+        cui_pop_id(ui);
+        r = rect_of(ui, vis_btn);
+        CHECK(r.w > 0);
+        click_at(ui, build_rt_test, &c, r.x + r.w * 0.5f, r.y + r.h * 0.5f);
+        CHECK(!c.r.source_mode);
+    }
+    type(ui, build_rt_test, &c, "Y");
+    CHECK(strcmp(c.html, "<p><a href=\"https://b.example\">CXYlick here</a></p>") == 0);
+
+    /* editing in source mode also clears stale active_mark.link without using the Visual button */
+    cui_destroy(ui);
+    ui = new_ctx();
+    memset(&c, 0, sizeof c);
+    c.autofocus = true;
+    snprintf(c.html, sizeof c.html, "<p><a href=\"https://a.example\">Click here</a></p>");
+    run(ui, build_rt_test, &c, 3);
+    key(ui, build_rt_test, &c, CUI_KEY_HOME, CUI_MOD_PRIMARY);
+    key(ui, build_rt_test, &c, CUI_KEY_RIGHT, 0);
+    key(ui, build_rt_test, &c, CUI_KEY_K, CUI_MOD_PRIMARY);
+    run(ui, build_rt_test, &c, 2);
+    type(ui, build_rt_test, &c, "https://b.example");
+    key(ui, build_rt_test, &c, CUI_KEY_ENTER, 0);
+    type(ui, build_rt_test, &c, "X");
+    CHECK(strcmp(c.html, "<p><a href=\"https://b.example\">CXlick here</a></p>") == 0);
+    {
+        cui_push_id(ui, "rt");
+        cui_push_id(ui, "#tb");
+        cui_id html_btn = cui_make_id(ui, "HTML");
+        cui_pop_id(ui);
+        cui_pop_id(ui);
+        cui_rect r = rect_of(ui, html_btn);
+        click_at(ui, build_rt_test, &c, r.x + r.w * 0.5f, r.y + r.h * 0.5f);
+        CHECK(c.r.source_mode);
+    }
+    er = rect_of(ui, cui_make_id(ui, "rt"));
+    click_at(ui, build_rt_test, &c, er.x + 80, er.y + 100);
+    key(ui, build_rt_test, &c, CUI_KEY_END, CUI_MOD_PRIMARY);
+    type(ui, build_rt_test, &c, "<p>2</p>");
+    c.no_toolbar = true;
+    c.no_source_toggle = true;
+    run(ui, build_rt_test, &c, 2);
+    CHECK(!c.r.source_mode);
+    key(ui, build_rt_test, &c, CUI_KEY_TAB, 0);
+    CHECK(c.r.focused);
+    type(ui, build_rt_test, &c, "Y");
+    CHECK(strcmp(c.html, "<p><a href=\"https://b.example\">CXYlick here</a></p>\n<p>2</p>") == 0);
 
     /* source mode undo enforces whole-edit capacity guarantee instead of truncating */
     cui_destroy(ui);

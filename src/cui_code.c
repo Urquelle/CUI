@@ -209,7 +209,15 @@ int cui__tokenize_ex(const cui__lang *L, bool json, const char *s, int n, int *s
         char c = s[i];
         if (c == ' ' || c == '\t') { int st = i; while (i < n && (s[i] == ' ' || s[i] == '\t')) i++; EMIT(st, i - st, TK_TEXT); continue; }
         if (L->line_comment && strncmp(s + i, L->line_comment, strlen(L->line_comment)) == 0) { EMIT(i, n - i, TK_COMMENT); break; }
-        if (L->block_comments && c == '/' && i + 1 < n && s[i + 1] == '*') { *state = 1; continue; }
+        if (L->block_comments && c == '/' && i + 1 < n && s[i + 1] == '*') {
+            int st = i;
+            i += 2;
+            *state = 1;
+            while (i < n && !(s[i] == '*' && i + 1 < n && s[i + 1] == '/')) i++;
+            if (i < n) { i += 2; *state = 0; }
+            EMIT(st, i - st, TK_COMMENT);
+            continue;
+        }
         if (L->hash_preproc && c == '#') {
             int st = i;
             i++;
