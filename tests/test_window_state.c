@@ -63,6 +63,21 @@ static bool close_to(float a, float b) { return a - b <= 1.0f && b - a <= 1.0f; 
 
 static bool has_size(cui_vec2 s, float w, float h) { return close_to(s.x, w) && close_to(s.y, h); }
 
+/* The state is the new one as soon as a change starts. macOS then animates the window into and out of
+ * fullscreen, one asked to leave while it still enters does both, and a change it refused is asked for
+ * again, so the size comes later: frames until it is there, for at most eight seconds. */
+static void settle_size(cui_app *app, float w, float h) {
+#ifdef __APPLE__
+    double start = cui_time(cui_app_ui(app));
+    cui_vec2 s = cui_app_size(app);
+    while (!has_size(s, w, h) && cui_time(cui_app_ui(app)) < start + 8 && step(app))
+        s = cui_app_size(app);
+    printf("  %.0fx%.0f after %.2f more seconds, state %s\n", s.x, s.y, cui_time(cui_app_ui(app)) - start, state_name(cui_app_window_state(app)));
+#else
+    (void)app; (void)w; (void)h;
+#endif
+}
+
 static cui_app *open_window(const cui_window_placement *at, bool custom) {
     return cui_app_create(&(cui_app_desc){ .title = "CUI window state test", .placement = at, .custom_title_bar = custom });
 }
@@ -311,6 +326,7 @@ static void test_fullscreen(cui_window_placement at, bool custom) {
 #endif
         cui_app_restore(app);
         if (reach(app, CUI_WINDOW_NORMAL, "restore from fullscreen")) {
+            settle_size(app, size.x, size.y);
             expect_size(app, w, h, "restore from fullscreen");
             expect_placement(app, was.x, was.y, was.width, was.height, CUI_WINDOW_NORMAL, "restore from fullscreen");
         }
@@ -335,7 +351,10 @@ static void test_fullscreen(cui_window_placement at, bool custom) {
             }
         }
         cui_app_restore(app);
-        if (reach(app, CUI_WINDOW_NORMAL, "and to normal")) expect_size(app, w, h, "and to normal");
+        if (reach(app, CUI_WINDOW_NORMAL, "and to normal")) {
+            settle_size(app, size.x, size.y);
+            expect_size(app, w, h, "and to normal");
+        }
     }
     cui_app_destroy(app);
 
@@ -351,22 +370,53 @@ static void test_fullscreen(cui_window_placement at, bool custom) {
             cui_app_restore(app);
             if (reach(app, CUI_WINDOW_MAXIMIZED, "restore after opening fullscreen")) {
                 cui_app_restore(app);
-                if (reach(app, CUI_WINDOW_NORMAL, "and again")) expect_size(app, w, h, "and again");
+                if (reach(app, CUI_WINDOW_NORMAL, "and again")) {
+                    settle_size(app, size.x, size.y);
+                    expect_size(app, w, h, "and again");
+                }
             }
         }
         cui_app_destroy(app);
     }
     at.state = CUI_WINDOW_NORMAL;
     desc.fixed_size = true;
-    app = cui_app_create(&desc);
-    expect(app != NULL, "open a fixed-size window fullscreen: window created");
-    if (app) {
+#ifdef __APPLE__
+    const int times = 6;   /* every other window closes while macOS still animates it, and the next opens into that */
+#else
+    const int times = 1;
+#endif
+    cui_vec2 whole = { 0, 0 };
+    for (int i = 0; i < times; i++) {
+        app = cui_app_create(&desc);
+        expect(app != NULL, "open a fixed-size window fullscreen: window created");
+        if (!app) return;
         if (reach(app, CUI_WINDOW_FULLSCREEN, "open a fixed-size window fullscreen")) {
+            if (i == 0) whole = cui_app_size(app);
+            settle_size(app, whole.x, whole.y);
             expect(cui_app_size(app).x > (float)at.width + 1, "fixed size: the content grew");
             cui_app_restore(app);
-            if (reach(app, CUI_WINDOW_NORMAL, "fixed size: restore") && (slot.x <= 0 || !has_size(cui_app_size(app), slot.x, slot.y)))
+            if (reach(app, CUI_WINDOW_NORMAL, "fixed size: restore") && (slot.x <= 0 || !has_size(cui_app_size(app), slot.x, slot.y))) {
+                settle_size(app, (float)at.width, (float)at.height);
                 expect_exact_size(app, at.width, at.height, "fixed size: restore");
+                if (i % 2 == 0) {
+                    settle(app, 1.5);
+                    expect(cui_app_window_state(app) == CUI_WINDOW_NORMAL, "fixed size: and stays normal");
+                    expect_exact_size(app, at.width, at.height, "fixed size: and stays as large");
+                }
+            }
         }
         cui_app_destroy(app);
     }
+
+    /* a fixed-size window that never was fullscreen: normal, and where it was moved to is saved */
+    desc.fullscreen = false;
+    app = cui_app_create(&desc);
+    expect(app != NULL, "fixed size: window created");
+    if (!app) return;
+    if (reach(app, CUI_WINDOW_NORMAL, "fixed size") && strict) {
+        cui_app_set_position(app, at.x + 30, at.y + 20);
+        settle(app, 0.3);
+        expect_placement(app, at.x + 30, at.y + 20, at.width, at.height, CUI_WINDOW_NORMAL, "fixed size, moved");
+    }
+    cui_app_destroy(app);
 }
