@@ -13249,6 +13249,15 @@ static bool has_color(cui_ctx *ui, cui_color want) {
     }
     return false;
 }
+static int color_verts(cui_ctx *ui, cui_color want) {
+    const cui_draw_data *d = cui_get_draw_data(ui);
+    int n = 0;
+    for (int i = 0; i < d->vertex_count; i++) {
+        cui_color k = d->vertices[i].color;
+        if (k.r == want.r && k.g == want.g && k.b == want.b && k.a == want.a) n++;
+    }
+    return n;
+}
 /** Does this source, in this language, draw anything in the color? */
 static bool code_has(const char *lang, const char *src, cui_color want) {
     cui_ctx *ui = new_ctx();
@@ -13257,6 +13266,14 @@ static bool code_has(const char *lang, const char *src, cui_color want) {
     bool r = has_color(ui, want);
     cui_destroy(ui);
     return r;
+}
+static int code_color_verts(const char *lang, const char *src, cui_color want) {
+    cui_ctx *ui = new_ctx();
+    sqlc_ctx c = { src, lang };
+    run(ui, build_sqlc, &c, 2);
+    int n = color_verts(ui, want);
+    cui_destroy(ui);
+    return n;
 }
 /** SQL keywords match in any case, -- and block comments hide them, and other languages stay case-sensitive. */
 static void test_sql_colors(void) {
@@ -15509,6 +15526,36 @@ static void test_rich_editor(void) {
     key(ui, build_rt_test, &c, CUI_KEY_V, CUI_MOD_PRIMARY);
     CHECK(strcmp(c.html, "<h1>Big Heading</h1>\n<h1>Big Heading</h1>") == 0);
 
+    /* rich paste onto a trailing <hr> creates a destination block after it, preserving block kind */
+    cui_destroy(ui);
+    ui = new_ctx();
+    memset(&c, 0, sizeof c);
+    c.autofocus = true;
+    snprintf(c.html, sizeof c.html, "<h1>Title</h1>\n<hr>");
+    run(ui, build_rt_test, &c, 2);
+    key(ui, build_rt_test, &c, CUI_KEY_HOME, CUI_MOD_PRIMARY);
+    key(ui, build_rt_test, &c, CUI_KEY_END, CUI_MOD_SHIFT);
+    key(ui, build_rt_test, &c, CUI_KEY_C, CUI_MOD_PRIMARY);
+    key(ui, build_rt_test, &c, CUI_KEY_END, CUI_MOD_PRIMARY);
+    key(ui, build_rt_test, &c, CUI_KEY_V, CUI_MOD_PRIMARY);
+    CHECK(strcmp(c.html, "<h1>Title</h1>\n<hr>\n<h1>Title</h1>") == 0);
+
+    /* rich paste of a fragment starting with <hr> splits the destination block instead of dropping <hr> */
+    cui_destroy(ui);
+    ui = new_ctx();
+    memset(&c, 0, sizeof c);
+    c.autofocus = true;
+    snprintf(c.html, sizeof c.html, "<hr>\n<p>Mid</p>\n<p>HelloWorld</p>");
+    run(ui, build_rt_test, &c, 2);
+    key(ui, build_rt_test, &c, CUI_KEY_HOME, CUI_MOD_PRIMARY);
+    key(ui, build_rt_test, &c, CUI_KEY_DOWN, CUI_MOD_SHIFT);
+    key(ui, build_rt_test, &c, CUI_KEY_END, CUI_MOD_SHIFT);
+    key(ui, build_rt_test, &c, CUI_KEY_C, CUI_MOD_PRIMARY);
+    key(ui, build_rt_test, &c, CUI_KEY_END, CUI_MOD_PRIMARY);
+    for (int k = 0; k < 5; k++) key(ui, build_rt_test, &c, CUI_KEY_LEFT, 0);
+    key(ui, build_rt_test, &c, CUI_KEY_V, CUI_MOD_PRIMARY);
+    CHECK(strcmp(c.html, "<hr>\n<p>Mid</p>\n<p>Hello</p>\n<hr>\n<p>MidWorld</p>") == 0);
+
     /* toolbar HR insertion on a 16-block document must not use a stale block pointer */
     cui_destroy(ui);
     ui = new_ctx();
@@ -15546,6 +15593,34 @@ static void test_rich_editor(void) {
     key(ui, build_rt_test, &c, CUI_KEY_BACKSPACE, 0);
     CHECK(strlen(c.html) < strlen("<p>DragSelectTest</p>"));
 
+    /* double-click and triple-click drag endpoints are invalidated on external document replacement */
+    cui_destroy(ui);
+    ui = new_ctx();
+    memset(&c, 0, sizeof c);
+    c.autofocus = true;
+    c.no_toolbar = true;
+    snprintf(c.html, sizeof c.html, "<p>");
+    for (int k = 0; k < 40; k++) strcat(c.html, "a ");
+    strcat(c.html, "word</p>");
+    run(ui, build_rt_test, &c, 3);
+    er = rect_of(ui, cui_make_id(ui, "rt"));
+    /* double-click and hold near the end of the wrapped paragraph */
+    cui_input_mouse_move(ui, er.x + er.w - 30, er.y + 80);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    run(ui, build_rt_test, &c, 1);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    run(ui, build_rt_test, &c, 1);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    run(ui, build_rt_test, &c, 1);
+    /* replace buffer with a tiny block while drag button is still held */
+    snprintf(c.html, sizeof c.html, "<p>x</p>");
+    cui_input_mouse_move(ui, er.x + 18, er.y + 20);
+    run(ui, build_rt_test, &c, 2);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    run(ui, build_rt_test, &c, 1);
+    key(ui, build_rt_test, &c, CUI_KEY_B, CUI_MOD_PRIMARY);
+    CHECK(strcmp(c.html, "<p>x</p>") == 0);
+
     /* HTML/XML syntax highlighting: multiline tag/attr/comment state and leading-space text */
     {
         cui_color kw = cui_oklch(0.52f, 0.20f, 305, 1);
@@ -15554,7 +15629,36 @@ static void test_rich_editor(void) {
         CHECK(code_has("html", "<item\n  name=\"val\">", ty));
         CHECK(code_has("html", "<item\n  name=\"val\">", sc));
         CHECK(code_has("html", "<a title=\"line1\nline2\">", sc));
+        CHECK(code_color_verts("html", "<a title=\"line1\nline2\">", sc) >
+              code_color_verts("html", "<a title=\"line1\n\">", sc));
         CHECK(!code_has("html", "<!-- a\n<p> -->", kw));
+        /* diff viewer and blame view preserve multiline HTML tag/attr state across lines */
+        {
+            cui_ctx *du = new_ctx();
+            cui_begin_frame(du, 0.016f);
+            cui_diff_view(du, "dh", "<item\n  name=\"val\">", "<item\n  name=\"val\">",
+                          .language = "html", .no_fold = true, .height = 180);
+            cui_end_frame(du);
+            cui_begin_frame(du, 0.016f);
+            cui_diff_view(du, "dh", "<item\n  name=\"val\">", "<item\n  name=\"val\">",
+                          .language = "html", .no_fold = true, .height = 180);
+            cui_end_frame(du);
+            CHECK(has_color(du, ty) && has_color(du, sc));
+            cui_destroy(du);
+
+            static const char *const blines[2] = { "<item", "  name=\"val\">" };
+            static const int bidx[2] = { 0, 0 };
+            static const cui_blame_commit bcom[1] = { { "abc1234", "Dev", "init", 1700000000 } };
+            cui_ctx *bu = new_ctx();
+            cui_begin_frame(bu, 0.016f);
+            cui_blame(bu, "bh", blines, bidx, 2, bcom, 1, .lang = "html", .height = 180);
+            cui_end_frame(bu);
+            cui_begin_frame(bu, 0.016f);
+            cui_blame(bu, "bh", blines, bidx, 2, bcom, 1, .lang = "html", .height = 180);
+            cui_end_frame(bu);
+            CHECK(has_color(bu, ty) && has_color(bu, sc));
+            cui_destroy(bu);
+        }
         /* plain '<' before whitespace must not enter tag state across lines */
         CHECK(code_has("html", "a < b\nit's text\n<p>tail</p>", kw));
         CHECK(!code_has("html", "a < b\nit's text\n<p>tail</p>", sc));

@@ -292,20 +292,21 @@ void cui__syntax_colors(cui_ctx *ui, cui_color *c) {
     c[TK_CONST] = dark ? cui_oklch(0.80f, 0.13f, 60, 1) : cui_oklch(0.58f, 0.16f, 50, 1);
 }
 
-/* the highlighter by language name, for other components (the diff viewer) */
-int cui__tokenize_lang(const char *lang, const char *s, int n, bool *in_block, cui__tok *out, int cap) {
+/* the highlighter by language name, for other components (the diff viewer, blame, stack trace) */
+int cui__tokenize_lang(const char *lang, const char *s, int n, int *state, cui__tok *out, int cap) {
     bool json = lang && !strcmp(lang, "json");
     cui__lang L = cui__lang_for(json ? NULL : lang);
-    return cui__tokenize(&L, json, s, n, in_block, out, cap < 256 ? cap : 256);
+    int dummy = 0;
+    return cui__tokenize_ex(&L, json, s, n, state ? state : &dummy, out, cap < 256 ? cap : 256);
 }
 
-float cui__draw_code_line(cui_ctx *ui, const char *lang, const char *s, int n, bool *in_block, float x, float y, float size, const cui_color *colors, float max_x) {
+float cui__draw_code_line(cui_ctx *ui, const char *lang, const char *s, int n, int *state, float x, float y, float size, const cui_color *colors, float max_x) {
     if (!lang) {
         cui__draw_text_line(ui, CUI_FONT_MONO, size, x, y, colors[TK_TEXT], s, n, true);
         return x + cui__text_width(ui, CUI_FONT_MONO, size, s, n, true);
     }
     cui__tok tk[256];
-    int nt = cui__tokenize_lang(lang, s, n, in_block, tk, 256), pos = 0;
+    int nt = cui__tokenize_lang(lang, s, n, state, tk, 256), pos = 0;
     for (int t = 0; t < nt && x <= max_x; t++) {
         if (tk[t].start > pos) x += cui__text_width(ui, CUI_FONT_MONO, size, s + pos, tk[t].start - pos, true);
         cui__draw_text_line(ui, CUI_FONT_MONO, size, x, y, colors[tk[t].kind], s + tk[t].start, tk[t].len, true);

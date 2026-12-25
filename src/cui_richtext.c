@@ -75,6 +75,7 @@ typedef struct {
     bool bar_drag;
     double last_activity;
     int drag_unit;            /* 0 none, 1 char, 2 word, 3 block */
+    uint32_t drag_gen;
     rt_pos drag_a, drag_b;
     float focus_t;
     uint64_t html_hash;
@@ -1508,6 +1509,7 @@ static bool rt_undo_step(cui_ctx *ui, rt_state *st, char *html, size_t cap, bool
     rt_parse_html(ui, &st->doc, html, (int)n);
     st->caret = rt_pos_clamp(&st->doc, e->caret);
     st->anchor = rt_pos_clamp(&st->doc, e->anchor);
+    st->drag_unit = 0;
     st->has_active_mark = false;
     st->html_len = (int)n;
     st->html_hash = rt_hash_bytes(html, (int)n);
@@ -1593,11 +1595,11 @@ static void rt_insert_html_fragment(cui_ctx *ui, rt_state *st, const char *frag)
     rt_parse_html(ui, &tmp, frag, (int)strlen(frag));
     rt_delete_selection(ui, st);
     if (tmp.count == 0) { rt_doc_free(ui, &tmp); return; }
-    /* Save tail of the current block if we are inserting multiple blocks */
+    /* Save tail of the current block if we are inserting multiple blocks or a leading HR */
     char *tail_txt = NULL;
     rt_mark *tail_mk = NULL;
     int tail_len = 0;
-    if (tmp.count > 1) {
+    if (tmp.count > 1 || tmp.blocks[0].kind == RT_BK_HR) {
         rt_block *cur = &st->doc.blocks[st->caret.blk];
         if (cur->kind != RT_BK_HR && st->caret.off < cur->len) {
             tail_len = cur->len - st->caret.off;
@@ -1620,12 +1622,25 @@ static void rt_insert_html_fragment(cui_ctx *ui, rt_state *st, const char *frag)
         if (bi > 0) {
             rt_doc_insert_block(ui, &st->doc, st->caret.blk + 1, S->kind, S->align);
             st->caret.blk++; st->caret.off = 0;
+        } else {
+            rt_block *D0 = &st->doc.blocks[st->caret.blk];
+            if (D0->kind == RT_BK_HR) {
+                rt_doc_insert_block(ui, &st->doc, st->caret.blk + 1, S->kind, S->align);
+                st->caret.blk++; st->caret.off = 0;
+            } else if (S->kind == RT_BK_HR) {
+                if (D0->len == 0) {
+                    D0->kind = RT_BK_HR;
+                    D0->align = RT_AL_LEFT;
+                } else {
+                    rt_doc_insert_block(ui, &st->doc, st->caret.blk + 1, RT_BK_HR, RT_AL_LEFT);
+                    st->caret.blk++; st->caret.off = 0;
+                }
+            } else if (D0->len == 0 && tail_len == 0 && (D0->kind == RT_BK_P || S->kind != RT_BK_P)) {
+                D0->kind = S->kind;
+                D0->align = S->align;
+            }
         }
         rt_block *D = &st->doc.blocks[st->caret.blk];
-        if (bi == 0 && D->len == 0 && tail_len == 0 && D->kind != RT_BK_HR && (D->kind == RT_BK_P || S->kind != RT_BK_P)) {
-            D->kind = S->kind;
-            D->align = S->align;
-        }
         if (S->kind != RT_BK_HR && D->kind != RT_BK_HR && S->len > 0) {
             if (lmap) {
                 for (int k = 0; k < S->len; k++) {
@@ -2281,6 +2296,7 @@ static bool rt_commit(rt_frame *F) {
         rt_parse_html(F->ui, &F->st->doc, F->html, F->st->html_len);
         F->st->caret = rt_pos_clamp(&F->st->doc, F->edit_caret);
         F->st->anchor = rt_pos_clamp(&F->st->doc, F->edit_anchor);
+        F->st->drag_unit = 0;
         F->st->active_mark = F->edit_active_mark;
         if (F->edit_has_active_mark && F->st->active_mark.link >= 0) {
             F->st->active_mark.link = F->edit_link_url
@@ -2644,6 +2660,7 @@ static void rt_build_toolbar(rt_frame *F) {
         so.tooltip = src ? "Switch to visual editor" : "Edit HTML source";
         if (cui_button_ex(ui, src ? "Visual" : "HTML", &so)) {
             st->source_mode = !st->source_mode;
+            st->drag_unit = 0;
             if (!st->source_mode) {
                 /* re-parse any changes made in HTML source mode */
                 int n = (int)strlen(F->html);
@@ -2753,26 +2770,29 @@ static void rt_handle_pointer(rt_frame *F) {
             if (!shift) st->anchor = hit;
             st->drag_a = st->anchor; st->drag_b = st->caret;
         }
+        st->drag_gen = st->doc_gen;
         st->has_active_mark = false;
         st->has_pref_x = false;
     }
     if (st->drag_unit > 0) {
-        if (!ui->mdown[0]) {
+        if (!ui->mdown[0] || st->drag_gen != st->doc_gen) {
             st->drag_unit = 0;
         } else if (F->known && !press_edge) {
             rt_pos hit = rt_hit_doc(ui, &F->lay, &st->doc, ui->mx - F->br.x, ui->my - F->br.y + (float)st->sy, NULL);
+            rt_pos da = rt_pos_clamp(&st->doc, st->drag_a);
+            rt_pos db = rt_pos_clamp(&st->doc, st->drag_b);
             if (st->drag_unit == 1) {
                 st->caret = hit;
             } else if (st->drag_unit == 2) {
                 int wa, wb;
                 rt_word_bounds(&st->doc.blocks[hit.blk], hit.off, &wa, &wb);
                 rt_pos p0 = { hit.blk, wa }, p1 = { hit.blk, wb };
-                if (rt_pos_cmp(p0, st->drag_a) < 0) { st->anchor = st->drag_b; st->caret = p0; }
-                else { st->anchor = st->drag_a; st->caret = p1; }
+                if (rt_pos_cmp(p0, da) < 0) { st->anchor = db; st->caret = p0; }
+                else { st->anchor = da; st->caret = p1; }
             } else if (st->drag_unit == 3) {
                 rt_pos p0 = { hit.blk, 0 }, p1 = { hit.blk, st->doc.blocks[hit.blk].len };
-                if (hit.blk < st->drag_a.blk) { st->anchor = st->drag_b; st->caret = p0; }
-                else { st->anchor = st->drag_a; st->caret = p1; }
+                if (hit.blk < da.blk) { st->anchor = db; st->caret = p0; }
+                else { st->anchor = da; st->caret = p1; }
             }
             /* auto-scroll while dragging outside viewport */
             if (ui->my < F->br.y) { st->sy = CUI_MAX(0.0, st->sy - 10.0); ui->animating = true; }
@@ -3034,6 +3054,7 @@ cui_rich_editor_result cui_rich_editor_ex(cui_ctx *ui, const char *id_str, char 
         rt_parse_html(ui, &st->doc, html, cur_len);
         st->caret = rt_pos_clamp(&st->doc, st->caret);
         st->anchor = rt_pos_clamp(&st->doc, st->anchor);
+        st->drag_unit = 0;
         st->html_len = cur_len;
         st->html_hash = cur_hash;
         st->synced = true;
@@ -3113,6 +3134,7 @@ cui_rich_editor_result cui_rich_editor_ex(cui_ctx *ui, const char *id_str, char 
             rt_parse_html(ui, &st->doc, html, n);
             st->caret = rt_pos_clamp(&st->doc, st->caret);
             st->anchor = rt_pos_clamp(&st->doc, st->anchor);
+            st->drag_unit = 0;
             st->has_active_mark = false;
             st->html_len = n;
             st->html_hash = rt_hash_bytes(html, n);

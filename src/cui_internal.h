@@ -956,14 +956,15 @@ static inline bool cui__markup_tag_open(const char *s, int n, int i) {
     return false;
 }
 /* Tokenize one line. *in_block carries an open block comment between lines;
- * cui__tokenize_ex carries richer multi-line lexical state (comments, markup tags & quoted attrs). */
+ * cui__tokenize_ex / cui__tokenize_lang carry full multi-line lexical state
+ * (0 normal, 1 block/markup comment, 2 inside markup tag, 3/4 inside "/' attr). */
 int cui__tokenize_ex(const cui__lang *L, bool json, const char *s, int n, int *state, cui__tok *out, int cap);
 int cui__tokenize(const cui__lang *L, bool json, const char *s, int n, bool *in_block, cui__tok *out, int cap);
-/* The same, by language name as the code block takes it ("c", "py", "json"...). */
-int cui__tokenize_lang(const char *lang, const char *s, int n, bool *in_block, cui__tok *out, int cap);
+/* The same, by language name as the code block takes it ("c", "py", "json", "html"...). */
+int cui__tokenize_lang(const char *lang, const char *s, int n, int *state, cui__tok *out, int cap);
 void cui__syntax_colors(cui_ctx *ui, cui_color *c);   /* CUI__TK_COUNT colors, by token kind */
 /* One line of code in the mono font at (x, y), highlighted when lang is set, stopping past
- * max_x; *in_block carries a block comment to the next line. Returns the x after it. */
-float cui__draw_code_line(cui_ctx *ui, const char *lang, const char *s, int n, bool *in_block, float x, float y, float size, const cui_color *colors, float max_x);
+ * max_x; *state carries multi-line lexical state to the next line. Returns the x after it. */
+float cui__draw_code_line(cui_ctx *ui, const char *lang, const char *s, int n, int *state, float x, float y, float size, const cui_color *colors, float max_x);
 
 #endif /* CUI_INTERNAL_H */
