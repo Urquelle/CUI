@@ -249,7 +249,7 @@ static void cui__paint_stk_source(cui_ctx *ui, cui_node *n, void *data) {
     const char *ln = cui__frame_printf(ui, "%d", last);
     float gw = cui__text_width(ui, CUI_FONT_MONO, p->size, ln, -1, true) + 20;
     cui_push_clip(ui, r);
-    bool block = false;
+    int state = 0;
     for (int k = 0; k < fr->source_count; k++) {
         int line = fr->source_first + k;
         float y = r.y + 6 + k * p->lh;
@@ -263,7 +263,9 @@ static void cui__paint_stk_source(cui_ctx *ui, cui_node *n, void *data) {
         const char *s = fr->source[k] ? fr->source[k] : "";
         int len = (int)strlen(s);
         float x = r.x + gw;
-        cui__draw_code_line(ui, p->lang, s, CUI_MIN(len, 400), &block, x, y + (p->lh - fh) * 0.5f, p->size, p->colors, r.x + r.w);
+        int draw_state = state;
+        cui__draw_code_line(ui, p->lang, s, CUI_MIN(len, 400), &draw_state, x, y + (p->lh - fh) * 0.5f, p->size, p->colors, r.x + r.w);
+        state = len > 400 ? cui__lex_state_lang(p->lang, s, len, state) : draw_state;
     }
     cui_pop_clip(ui);
 }

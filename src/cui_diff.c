@@ -827,7 +827,7 @@ static void cui__diff_paint_text(cui_ctx *ui, const cui__diff_common *c, const c
         for (int k = 0; k < sd->ntok; k++) {
             const char *s = sd->text + sd->toks[k].start;
             int len = sd->toks[k].len;
-            if (s[0] != ' ') cui__draw_text_line(ui, CUI_FONT_MONO, size, px, ty, c->colors[sd->toks[k].kind], s, len, true);
+            cui__draw_text_line(ui, CUI_FONT_MONO, size, px, ty, c->colors[sd->toks[k].kind], s, len, true);
             px += cui__text_width(ui, CUI_FONT_MONO, size, s, len, true);
         }
         /* text past the last token (more tokens than the tokenizer keeps) */
@@ -1015,9 +1015,9 @@ static void cui__diff_side_fill(cui_ctx *ui, const cui__diff *D, int side, int l
     if (l->mark & CUI__DL_EOL_TAG) out->tag = l->eol == 2 ? "CRLF" : l->eol == 1 ? "LF" : "No newline at end of file";
     /* syntax */
     if (lang && o > 0) {
-        bool block = D->inblock[side] && D->inblock[side][line];
+        int state = D->inblock[side] ? (int)D->inblock[side][line] : 0;
         cui__tok tk[256];
-        int nt = cui__tokenize_lang(lang, dst, o, &block, tk, 256);
+        int nt = cui__tokenize_lang(lang, dst, o, &state, tk, 256);
         cui__tok *keep = cui__frame_alloc(ui, sizeof *keep * (size_t)(nt > 0 ? nt : 1));
         memcpy(keep, tk, sizeof *keep * (size_t)nt);
         out->toks = keep;
@@ -1032,16 +1032,14 @@ static void cui__diff_lang(cui_ctx *ui, cui__diff *D, const char *lang) {
     D->lang_ready = true;
     D->lang_hash = h;
     if (!lang) return;
-    cui__tok tk[256];
     for (int s = 0; s < 2; s++) {
         if (!D->inblock[s]) D->inblock[s] = cui__df_alloc(D->A, (size_t)D->n[s]);
         if (!D->inblock[s]) return;
-        bool block = false;
+        int state = 0;
         for (int i = 0; i < D->n[s]; i++) {
-            D->inblock[s][i] = block;
+            D->inblock[s][i] = (uint8_t)state;
             const cui__dline *l = &D->lines[s][i];
-            int n = (int)CUI_MIN(l->len, (uint32_t)CUI__DIFF_DRAW_MAX);
-            cui__tokenize_lang(lang, D->text[s] + l->off, n, &block, tk, 256);   /* the copy ends in a terminator */
+            state = cui__lex_state_lang(lang, D->text[s] + l->off, (int)l->len, state);
         }
     }
     (void)ui;
