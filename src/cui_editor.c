@@ -335,75 +335,12 @@ static void cui__ed_type(cui__ed *E, const char *text, int n, int lang_kind) {
     cui__ed_replace(E, s0, s1, text, n, s1 > s0 ? 3 : 1);
 }
 
-/* Multi-line lexical state after s[i, e) given state `st` before it:
- * 0 normal, 1 block/markup comment, 2 inside markup tag, 3/4 inside "/' attr. */
-static int cui__ed_scan_line(const cui__lang *L, const char *s, int i, int e, int st) {
-    if (L->markup) {
-        if (st == 0 && !memchr(s + i, '<', (size_t)(e - i))) return 0;
-        while (i < e) {
-            if (st == 1) {
-                while (i < e && !(s[i] == '-' && i + 2 < e && s[i + 1] == '-' && s[i + 2] == '>')) i++;
-                if (i < e) { i += 3; st = 0; }
-                continue;
-            }
-            if (st == 3 || st == 4) {
-                char q = st == 3 ? '"' : '\'';
-                while (i < e && s[i] != q) i++;
-                if (i < e) { i++; st = 2; }
-                continue;
-            }
-            if (st == 2) {
-                if (s[i] == '>') { i++; st = 0; }
-                else if (s[i] == '"') { i++; st = 3; }
-                else if (s[i] == '\'') { i++; st = 4; }
-                else i++;
-                continue;
-            }
-            if (s[i] == '<') {
-                if (i + 3 < e && s[i + 1] == '!' && s[i + 2] == '-' && s[i + 3] == '-') {
-                    i += 4; st = 1;
-                    continue;
-                }
-                if (!cui__markup_tag_open(s, e, i)) {
-                    i++;
-                    continue;
-                }
-                i++;
-                if (i < e && (s[i] == '/' || s[i] == '!' || s[i] == '?')) i++;
-                st = 2;
-                continue;
-            }
-            i++;
-        }
-        return st;
-    }
-    if (st == 0 && !memchr(s + i, '/', (size_t)(e - i))) return 0;
-    size_t lc = L->line_comment ? strlen(L->line_comment) : 0;
-    while (i < e) {
-        if (st == 1) {
-            while (i < e && !(s[i] == '*' && i + 1 < e && s[i + 1] == '/')) i++;
-            if (i < e) { i += 2; st = 0; }
-            continue;
-        }
-        char c = s[i];
-        if (lc && (size_t)(e - i) >= lc && strncmp(s + i, L->line_comment, lc) == 0) break;
-        if (c == '/' && i + 1 < e && s[i + 1] == '*') { st = 1; i += 2; continue; }
-        if (c == '"' || c == '\'' || (c == '`' && L->backtick)) {
-            i++;
-            while (i < e && s[i] != c) { if (s[i] == '\\' && i + 1 < e) i++; i++; }
-            if (i < e) i++;
-            continue;
-        }
-        i++;
-    }
-    return st;
-}
-
 /* Multi-line lexical state at the start of line `upto`. */
 static int cui__ed_block_state(const cui__ed *E, const cui__lang *L, int upto) {
     if (!L->block_comments && !L->markup) return 0;
     int st = 0;
-    for (int line = 0; line < upto; line++) st = cui__ed_scan_line(L, E->buf, E->ls[line], cui__ed_end(E, line), st);
+    for (int line = 0; line < upto; line++)
+        st = cui__lex_state_line(L, E->buf + E->ls[line], cui__ed_end(E, line) - E->ls[line], st);
     return st;
 }
 
@@ -557,7 +494,7 @@ static void cui__paint_editor(cui_ctx *ui, cui_node *n, void *data) {
             cui__ed_run(ui, p, s, a, b, ca, x0, y + ty, p->colors[toks[t].kind]);
         }
         /* multi-line state opened or closed past the columns in view still carries on */
-        if (stop < le && (p->lang.block_comments || p->lang.markup)) lex_state = cui__ed_scan_line(&p->lang, s, ls, le, was_state);
+        if (stop < le && (p->lang.block_comments || p->lang.markup)) lex_state = cui__lex_state_line(&p->lang, s + ls, le - ls, was_state);
     }
     /* placeholder */
     if (p->empty && p->placeholder)

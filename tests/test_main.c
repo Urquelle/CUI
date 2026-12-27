@@ -15157,7 +15157,7 @@ static void test_click_on_press(void) {
 }
 
 typedef struct {
-    char html[8192];
+    char html[32768];
     size_t cap;
     bool read_only;
     bool no_toolbar;
@@ -15791,6 +15791,202 @@ static void test_rich_editor(void) {
     c.cap = sizeof c.html;
     key(ui, build_rt_test, &c, CUI_KEY_Z, CUI_MOD_PRIMARY);
     CHECK(c.r.changed && strcmp(c.html, "<p>LongSourceText</p>") == 0);
+
+    /* Refused Enter on 64-byte buffer with <blockquote>q</blockquote> must rebuild layout cleanly */
+    cui_destroy(ui);
+    ui = new_ctx();
+    memset(&c, 0, sizeof c);
+    c.autofocus = true;
+    c.cap = 64;
+    snprintf(c.html, c.cap, "<blockquote>q</blockquote>");
+    run(ui, build_rt_test, &c, 3);
+    /* press Enter twice in one frame: second Enter overflows 64 bytes and rolls back */
+    cui_input_key(ui, CUI_KEY_ENTER, true, 0);
+    cui_input_key(ui, CUI_KEY_ENTER, true, 0);
+    run(ui, build_rt_test, &c, 1);
+    CHECK(c.r.refused && c.r.block_count == 2);
+    CHECK(strcmp(c.html, "<blockquote></blockquote>\n<blockquote>q</blockquote>") == 0);
+    run(ui, build_rt_test, &c, 2);
+
+    /* Read-only editor with Ctrl+C and Ctrl+X in the same frame must not delete selection */
+    cui_destroy(ui);
+    ui = new_ctx();
+    memset(&c, 0, sizeof c);
+    c.autofocus = true;
+    c.read_only = true;
+    snprintf(c.html, sizeof c.html, "<p>Keep me</p>");
+    run(ui, build_rt_test, &c, 3);
+    key(ui, build_rt_test, &c, CUI_KEY_A, CUI_MOD_PRIMARY);
+    cui_input_key(ui, CUI_KEY_C, true, CUI_MOD_PRIMARY);
+    cui_input_key(ui, CUI_KEY_X, true, CUI_MOD_PRIMARY);
+    run(ui, build_rt_test, &c, 1);
+    CHECK(!c.r.changed && strcmp(c.html, "<p>Keep me</p>") == 0 && c.r.char_count == 7);
+    CHECK(cui_get_clipboard_text(ui) && strcmp(cui_get_clipboard_text(ui), "Keep me") == 0);
+
+    /* Round-trip fidelity: empty blockquote, every block kind, and <div><p>in</p></div> */
+    cui_destroy(ui);
+    ui = new_ctx();
+    memset(&c, 0, sizeof c);
+    c.autofocus = true;
+    snprintf(c.html, sizeof c.html, "<blockquote>q</blockquote>");
+    run(ui, build_rt_test, &c, 3);
+    key(ui, build_rt_test, &c, CUI_KEY_HOME, CUI_MOD_PRIMARY);
+    key(ui, build_rt_test, &c, CUI_KEY_ENTER, 0);
+    CHECK(strcmp(c.html, "<blockquote></blockquote>\n<blockquote>q</blockquote>") == 0 && c.r.block_count == 2);
+    {
+        char saved_bq[256];
+        snprintf(saved_bq, sizeof saved_bq, "%s", c.html);
+        cui_ctx *ui2 = new_ctx();
+        rt_test_ctx c2;
+        memset(&c2, 0, sizeof c2);
+        snprintf(c2.html, sizeof c2.html, "%s", saved_bq);
+        run(ui2, build_rt_test, &c2, 2);
+        CHECK(c2.r.block_count == 2 && !c2.r.has_unsupported);
+        cui_destroy(ui2);
+    }
+    /* Every supported block kind (empty and populated, with alignment) round-trips with same block count */
+    {
+        const char *all_blocks =
+            "<p></p>\n"
+            "<p style=\"text-align: center\">Para</p>\n"
+            "<h1></h1>\n"
+            "<h2>H2</h2>\n"
+            "<h3></h3>\n"
+            "<h4>H4</h4>\n"
+            "<h5></h5>\n"
+            "<h6>H6</h6>\n"
+            "<ul>\n  <li></li>\n  <li>UL</li>\n</ul>\n"
+            "<ol>\n  <li></li>\n  <li>OL</li>\n</ol>\n"
+            "<blockquote></blockquote>\n"
+            "<blockquote style=\"text-align: right\">Q</blockquote>\n"
+            "<pre><code></code></pre>\n"
+            "<pre><code>int x = 1;</code></pre>\n"
+            "<hr>";
+        cui_ctx *ui2 = new_ctx();
+        rt_test_ctx c2;
+        memset(&c2, 0, sizeof c2);
+        c2.autofocus = true;
+        snprintf(c2.html, sizeof c2.html, "%s", all_blocks);
+        run(ui2, build_rt_test, &c2, 3);
+        CHECK(c2.r.block_count == 17 && !c2.r.has_unsupported);
+        /* edit + undo + redo verifies serialized output matches input block-for-block */
+        key(ui2, build_rt_test, &c2, CUI_KEY_HOME, CUI_MOD_PRIMARY);
+        type(ui2, build_rt_test, &c2, "X");
+        key(ui2, build_rt_test, &c2, CUI_KEY_BACKSPACE, 0);
+        CHECK(strcmp(c2.html, all_blocks) == 0 && c2.r.block_count == 17);
+        cui_destroy(ui2);
+    }
+    /* <div><p>in</p></div> must not gain an empty paragraph */
+    snprintf(c.html, sizeof c.html, "<div><p>in</p></div>");
+    run(ui, build_rt_test, &c, 2);
+    CHECK(c.r.block_count == 1 && c.r.word_count == 1 && c.r.char_count == 2 && c.r.has_unsupported);
+
+    /* has_unsupported reports lossy HTML before the first edit, with zero false positives on supported HTML */
+    {
+        static const char *const lossy_samples[] = {
+            "<h1 id=top>T</h1>",
+            "<p>See <img src=a.png> this</p>",
+            "<table><tr><td>A</td></tr></table>",
+            "<ul><li>a<ul><li>b</li></ul></li></ul>",
+            "<ol start=\"5\"><li>a</li></ol>",
+            "<!-- comment --><p>hi</p>",
+            "<p>foo&nbsp;bar</p>",
+            "<p><a href=\"https://x.test\" target=\"_blank\">link</a></p>",
+            "<p><span class=\"hi\">text</span></p>",
+        };
+        for (int k = 0; k < (int)(sizeof lossy_samples / sizeof lossy_samples[0]); k++) {
+            snprintf(c.html, sizeof c.html, "%s", lossy_samples[k]);
+            run(ui, build_rt_test, &c, 2);
+            CHECK(c.r.has_unsupported);
+        }
+        /* editing clears has_unsupported; undo restores original HTML and has_unsupported */
+        snprintf(c.html, sizeof c.html, "<h1 id=top>T</h1>");
+        run(ui, build_rt_test, &c, 2);
+        CHECK(c.r.has_unsupported);
+        key(ui, build_rt_test, &c, CUI_KEY_END, CUI_MOD_PRIMARY);
+        type(ui, build_rt_test, &c, "!");
+        CHECK(!c.r.has_unsupported && strcmp(c.html, "<h1>T!</h1>") == 0);
+        key(ui, build_rt_test, &c, CUI_KEY_Z, CUI_MOD_PRIMARY);
+        CHECK(c.r.has_unsupported && strcmp(c.html, "<h1 id=top>T</h1>") == 0);
+
+        /* supported HTML including serializer-emitted &nbsp; and data-tone must NOT set has_unsupported */
+        snprintf(c.html, sizeof c.html,
+                 "<h1>Title</h1>\n"
+                 "<p style=\"text-align: center\">&nbsp;a &nbsp;b &nbsp;"
+                 "<span data-tone=\"info\" style=\"color: #2563eb\">c</span> "
+                 "<a href=\"https://example.com\">d</a>&nbsp;</p>");
+        run(ui, build_rt_test, &c, 2);
+        CHECK(!c.r.has_unsupported);
+    }
+
+    /* Arabic / RTL text in editable and read-only modes */
+    cui_destroy(ui);
+    ui = new_ctx();
+    memset(&c, 0, sizeof c);
+    c.autofocus = true;
+    snprintf(c.html, sizeof c.html, "<p>\xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7 <strong>\xd8\xa8\xd8\xa7\xd9\x84\xd8\xb9\xd8\xa7\xd9\x84\xd9\x85</strong></p>");
+    run(ui, build_rt_test, &c, 3);
+    key(ui, build_rt_test, &c, CUI_KEY_END, CUI_MOD_PRIMARY);
+    type(ui, build_rt_test, &c, "!");
+    CHECK(strstr(c.html, "\xd8\xa8\xd8\xa7\xd9\x84\xd8\xb9\xd8\xa7\xd9\x84\xd9\x85!</strong>") != NULL);
+    c.read_only = true;
+    run(ui, build_rt_test, &c, 2);
+    CHECK(cui_get_draw_data(ui)->vertex_count > 0);
+    c.read_only = false;
+
+    /* Large document paints only visible blocks (bounded vertex count regardless of block count) */
+    {
+        cui_ctx *ui_small = new_ctx(), *ui_big = new_ctx();
+        static rt_test_ctx cs, cb;
+        memset(&cs, 0, sizeof cs);
+        memset(&cb, 0, sizeof cb);
+        cs.no_toolbar = true;
+        cb.no_toolbar = true;
+        size_t os = 0, ob = 0;
+        for (int k = 0; k < 20; k++) os += (size_t)snprintf(cs.html + os, sizeof cs.html - os, "<p>Paragraph line %d with sample text.</p>\n", k);
+        for (int k = 0; k < 400; k++) ob += (size_t)snprintf(cb.html + ob, sizeof cb.html - ob, "<p>Paragraph line %d with sample text.</p>\n", k);
+        run(ui_small, build_rt_test, &cs, 3);
+        run(ui_big, build_rt_test, &cb, 3);
+        CHECK(cb.r.block_count == 400);
+        int vs = cui_get_draw_data(ui_small)->vertex_count;
+        int vb = cui_get_draw_data(ui_big)->vertex_count;
+        CHECK(vb > 0 && vb < vs * 2);
+        cui_destroy(ui_small);
+        cui_destroy(ui_big);
+    }
+
+    /* Diff/blame/stack-trace multiline HTML edge cases & C slash-star-slash comment fix */
+    {
+        cui_color kw = cui_oklch(0.52f, 0.20f, 305, 1);
+        cui_color sc = cui_oklch(0.52f, 0.14f, 150, 1);
+        cui_color cm = cui_color_of(ui, CUI_COLOR_TEXT_MUTED);
+        /* C: slash-star-slash opens a comment without immediately closing it */
+        CHECK(code_has("c", "/*/ int x = 1; */", cm));
+        CHECK(!code_has("c", "/*/ int x = 1; */", kw));
+        /* diff viewer draws quoted-attribute continuation tokens starting with spaces */
+        cui_ctx *d1 = new_ctx(), *d2 = new_ctx();
+        cui_begin_frame(d1, 0.016f); cui_diff_view(d1, "ds1", "<a title=\"first\n  \">", "<a title=\"first\n  \">", .language = "html", .no_fold = true, .height = 180); cui_end_frame(d1);
+        cui_begin_frame(d1, 0.016f); cui_diff_view(d1, "ds1", "<a title=\"first\n  \">", "<a title=\"first\n  \">", .language = "html", .no_fold = true, .height = 180); cui_end_frame(d1);
+        cui_begin_frame(d2, 0.016f); cui_diff_view(d2, "ds2", "<a title=\"first\n  second\">", "<a title=\"first\n  second\">", .language = "html", .no_fold = true, .height = 180); cui_end_frame(d2);
+        cui_begin_frame(d2, 0.016f); cui_diff_view(d2, "ds2", "<a title=\"first\n  second\">", "<a title=\"first\n  second\">", .language = "html", .no_fold = true, .height = 180); cui_end_frame(d2);
+        CHECK(cui_get_draw_data(d2)->vertex_count > cui_get_draw_data(d1)->vertex_count);
+        cui_destroy(d1); cui_destroy(d2);
+
+        /* long HTML line (>2000 bytes) closing attribute before newline does not color next line as string */
+        static char long_attr[2400];
+        memcpy(long_attr, "<a title=\"", 10);
+        memset(long_attr + 10, 'x', 2200);
+        memcpy(long_attr + 2210, "\">", 3);
+        const char *blines[2] = { long_attr, "<p>tail</p>" };
+        const int bidx[2] = { 0, 0 };
+        const cui_blame_commit bcom[1] = { { "abc1234", "Dev", "init", 1700000000 } };
+        cui_ctx *bu = new_ctx();
+        cui_begin_frame(bu, 0.016f); cui_blame(bu, "blong", blines, bidx, 2, bcom, 1, .lang = "html", .height = 180); cui_end_frame(bu);
+        cui_begin_frame(bu, 0.016f); cui_blame(bu, "blong", blines, bidx, 2, bcom, 1, .lang = "html", .height = 180); cui_end_frame(bu);
+        CHECK(has_color(bu, kw));
+        cui_destroy(bu);
+        (void)sc;
+    }
 
     /* malformed & edge-case HTML must never crash (including overwide alternating marks & justified text) */
     cui_destroy(ui);

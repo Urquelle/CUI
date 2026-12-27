@@ -962,6 +962,9 @@ int cui__tokenize_ex(const cui__lang *L, bool json, const char *s, int n, int *s
 int cui__tokenize(const cui__lang *L, bool json, const char *s, int n, bool *in_block, cui__tok *out, int cap);
 /* The same, by language name as the code block takes it ("c", "py", "json", "html"...). */
 int cui__tokenize_lang(const char *lang, const char *s, int n, int *state, cui__tok *out, int cap);
+/* Multi-line lexical state after scanning the whole line s[0..n) from `state`, without emitting tokens. */
+int cui__lex_state_line(const cui__lang *L, const char *s, int n, int state);
+int cui__lex_state_lang(const char *lang, const char *s, int n, int state);
 void cui__syntax_colors(cui_ctx *ui, cui_color *c);   /* CUI__TK_COUNT colors, by token kind */
 /* One line of code in the mono font at (x, y), highlighted when lang is set, stopping past
  * max_x; *state carries multi-line lexical state to the next line. Returns the x after it. */

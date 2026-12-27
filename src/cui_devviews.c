@@ -747,11 +747,10 @@ cui_blame_result cui_blame_ex(cui_ctx *ui, const char *id_str, const char *const
         }
         if (s->in_block) {
             int state = 0;
-            cui__tok tk[256];
             for (int i = 0; i < line_count; i++) {
                 s->in_block[i] = (uint8_t)state;
                 const char *t = lines[i] ? lines[i] : "";
-                cui__tokenize_lang(o->lang, t, (int)CUI_MIN(strlen(t), (size_t)2000), &state, tk, 256);
+                state = cui__lex_state_lang(o->lang, t, (int)strlen(t), state);
             }
         }
     }

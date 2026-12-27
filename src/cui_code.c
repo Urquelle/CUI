@@ -300,6 +300,74 @@ int cui__tokenize_lang(const char *lang, const char *s, int n, int *state, cui__
     return cui__tokenize_ex(&L, json, s, n, state ? state : &dummy, out, cap < 256 ? cap : 256);
 }
 
+int cui__lex_state_line(const cui__lang *L, const char *s, int n, int st) {
+    if (!L || L->plain) return 0;
+    int i = 0;
+    if (L->markup) {
+        if (st == 0 && !memchr(s, '<', (size_t)n)) return 0;
+        while (i < n) {
+            if (st == 1) {
+                while (i < n && !(s[i] == '-' && i + 2 < n && s[i + 1] == '-' && s[i + 2] == '>')) i++;
+                if (i < n) { i += 3; st = 0; }
+                continue;
+            }
+            if (st == 3 || st == 4) {
+                char q = st == 3 ? '"' : '\'';
+                while (i < n && s[i] != q) i++;
+                if (i < n) { i++; st = 2; }
+                continue;
+            }
+            if (st == 2) {
+                if (s[i] == '>') { i++; st = 0; }
+                else if (s[i] == '"') { i++; st = 3; }
+                else if (s[i] == '\'') { i++; st = 4; }
+                else i++;
+                continue;
+            }
+            if (s[i] == '<') {
+                if (i + 3 < n && s[i + 1] == '!' && s[i + 2] == '-' && s[i + 3] == '-') {
+                    i += 4; st = 1;
+                    continue;
+                }
+                if (!cui__markup_tag_open(s, n, i)) { i++; continue; }
+                i++;
+                if (i < n && (s[i] == '/' || s[i] == '!' || s[i] == '?')) i++;
+                st = 2;
+                continue;
+            }
+            i++;
+        }
+        return st;
+    }
+    if (!L->block_comments) return 0;
+    if (st == 0 && !memchr(s, '/', (size_t)n)) return 0;
+    size_t lc = L->line_comment ? strlen(L->line_comment) : 0;
+    while (i < n) {
+        if (st == 1) {
+            while (i < n && !(s[i] == '*' && i + 1 < n && s[i + 1] == '/')) i++;
+            if (i < n) { i += 2; st = 0; }
+            continue;
+        }
+        char c = s[i];
+        if (lc && (size_t)(n - i) >= lc && strncmp(s + i, L->line_comment, lc) == 0) break;
+        if (c == '/' && i + 1 < n && s[i + 1] == '*') { st = 1; i += 2; continue; }
+        if (c == '"' || c == '\'' || (c == '`' && L->backtick)) {
+            i++;
+            while (i < n && s[i] != c) { if (s[i] == '\\' && i + 1 < n) i++; i++; }
+            if (i < n) i++;
+            continue;
+        }
+        i++;
+    }
+    return st;
+}
+
+int cui__lex_state_lang(const char *lang, const char *s, int n, int st) {
+    if (!lang || !strcmp(lang, "json")) return 0;
+    cui__lang L = cui__lang_for(lang);
+    return cui__lex_state_line(&L, s, n, st);
+}
+
 float cui__draw_code_line(cui_ctx *ui, const char *lang, const char *s, int n, int *state, float x, float y, float size, const cui_color *colors, float max_x) {
     if (!lang) {
         cui__draw_text_line(ui, CUI_FONT_MONO, size, x, y, colors[TK_TEXT], s, n, true);

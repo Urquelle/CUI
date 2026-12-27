@@ -2008,9 +2008,12 @@ CUI_API void cui_code_editor_find(cui_ctx *ui, const char *id, const char *query
 
 /* Rich text editor: a WYSIWYG editor backed by an HTML buffer. You own the
  * NUL-terminated HTML string and its capacity; edits serialize clean semantic
- * HTML (<p>, <h1>..<h3>, <strong>, <em>, <u>, <s>, <code>, <pre>, <blockquote>,
+ * HTML (<p>, <h1>..<h6>, <strong>, <em>, <u>, <s>, <code>, <pre>, <blockquote>,
  * <ul>/<ol>/<li>, <a>, <br>, <hr>, text-align and color) back into the buffer,
- * and external changes to the buffer are parsed automatically.
+ * and external changes to the buffer are parsed automatically. Constructs
+ * outside that subset (such as <img>, <table>, nested lists, comments, extra
+ * attributes like id/class/start, or &nbsp; between words) are not preserved
+ * on edit and are flagged before any edit via `r.has_unsupported`.
  *
  *     static char html[64 * 1024] = "<h1>Hello</h1><p>Edit <strong>me</strong>.</p>";
  *     cui_rich_editor_result r = cui_rich_editor(ui, "doc", html, sizeof html, .height = 420);
@@ -2044,6 +2047,7 @@ typedef struct cui_rich_editor_result {
     bool refused;              /* an edit did not fit in `cap` and was dropped */
     bool focused;              /* the editor (or a toolbar popup) has keyboard focus */
     bool source_mode;          /* true while showing raw HTML source */
+    bool has_unsupported;      /* loaded HTML holds tags, attributes or entities the visual editor drops on edit */
     int block_count;           /* number of blocks in the document */
     int word_count;            /* plain-text word count */
     int char_count;            /* plain-text character count */
