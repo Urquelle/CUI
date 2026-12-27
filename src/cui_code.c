@@ -103,7 +103,7 @@ static bool cui__ident_start(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A
 static bool cui__ident_char(char c) { return cui__ident_start(c) || (c >= '0' && c <= '9'); }
 
 /* Tokenize one line. *state carries multi-line lexical state between lines:
- * 0 normal, 1 block/markup comment, 2 inside markup tag, 3/4 inside "/' attr. */
+ * 0 normal, 1 block/markup comment, 2 inside markup tag, 3/4 inside "/' attr, 5 CDATA. */
 int cui__tokenize_ex(const cui__lang *L, bool json, const char *s, int n, int *state, cui__tok *out, int cap) {
     int count = 0, i = 0;
 #define EMIT(st, ln, k) do { if (count < cap) { out[count].start = (st); out[count].len = (ln); out[count].kind = (uint8_t)(k); count++; } } while (0)
@@ -115,6 +115,13 @@ int cui__tokenize_ex(const cui__lang *L, bool json, const char *s, int n, int *s
                 while (i < n && !(s[i] == '-' && i + 2 < n && s[i + 1] == '-' && s[i + 2] == '>')) i++;
                 if (i < n) { i += 3; *state = 0; }
                 EMIT(st, i - st, TK_COMMENT);
+                continue;
+            }
+            if (*state == 5) {
+                int st = i;
+                while (i < n && !(s[i] == ']' && i + 2 < n && s[i + 1] == ']' && s[i + 2] == '>')) i++;
+                if (i > st) EMIT(st, i - st, TK_TEXT);
+                if (i < n) { EMIT(i, 3, TK_PUNCT); i += 3; *state = 0; }
                 continue;
             }
             if (*state == 3 || *state == 4) {
@@ -164,6 +171,12 @@ int cui__tokenize_ex(const cui__lang *L, bool json, const char *s, int n, int *s
                     EMIT(st, i - st, TK_COMMENT);
                     continue;
                 }
+                if (i + 8 < n && strncmp(s + i, "<![CDATA[", 9) == 0) {
+                    EMIT(i, 9, TK_PUNCT);
+                    i += 9;
+                    *state = 5;
+                    continue;
+                }
                 if (!cui__markup_tag_open(s, n, i)) {
                     EMIT(i, 1, TK_TEXT);
                     i++;
@@ -180,8 +193,8 @@ int cui__tokenize_ex(const cui__lang *L, bool json, const char *s, int n, int *s
             }
             if (s[i] == '&') {
                 int es = i++;
-                while (i < n && i - es < 12 && s[i] != ';' && s[i] != '<' && s[i] != ' ' && s[i] != '\t') i++;
-                if (i < n && s[i] == ';') { i++; EMIT(es, i - es, TK_CONST); continue; }
+                while (i < n && s[i] != ';' && s[i] != '<' && s[i] != '&' && s[i] != ' ' && s[i] != '\t') i++;
+                if (i > es + 1 && i < n && s[i] == ';') { i++; EMIT(es, i - es, TK_CONST); continue; }
                 EMIT(es, i - es, TK_TEXT);
                 continue;
             }
@@ -311,6 +324,11 @@ int cui__lex_state_line(const cui__lang *L, const char *s, int n, int st) {
                 if (i < n) { i += 3; st = 0; }
                 continue;
             }
+            if (st == 5) {
+                while (i < n && !(s[i] == ']' && i + 2 < n && s[i + 1] == ']' && s[i + 2] == '>')) i++;
+                if (i < n) { i += 3; st = 0; }
+                continue;
+            }
             if (st == 3 || st == 4) {
                 char q = st == 3 ? '"' : '\'';
                 while (i < n && s[i] != q) i++;
@@ -327,6 +345,10 @@ int cui__lex_state_line(const cui__lang *L, const char *s, int n, int st) {
             if (s[i] == '<') {
                 if (i + 3 < n && s[i + 1] == '!' && s[i + 2] == '-' && s[i + 3] == '-') {
                     i += 4; st = 1;
+                    continue;
+                }
+                if (i + 8 < n && strncmp(s + i, "<![CDATA[", 9) == 0) {
+                    i += 9; st = 5;
                     continue;
                 }
                 if (!cui__markup_tag_open(s, n, i)) { i++; continue; }
@@ -407,6 +429,7 @@ static void cui__paint_code(cui_ctx *ui, cui_node *n, void *data) {
     cui__code_paint *p = data;
     cui_rect r = n->rect;
     float fh = cui__font_line_height(ui, CUI_FONT_MONO, p->size);
+    float tab_w = cui__text_width(ui, CUI_FONT_MONO, p->size, "    ", 4, true);
     float x0 = r.x + p->pad + p->gutter, y = r.y + p->pad;
     int lex_state = 0;
     int line = 1, i = 0;
@@ -431,18 +454,30 @@ static void cui__paint_code(cui_ctx *ui, cui_node *n, void *data) {
             const char *s = p->code + i + toks[k].start;
             int len = toks[k].len;
             drawn_end = toks[k].start + len;
-            /* tabs become four spaces */
-            if (len > 0 && s[0] == '\t') { x += cui__text_width(ui, CUI_FONT_MONO, p->size, "    ", 4, true) * (float)len; continue; }
-            if (toks[k].kind != TK_TEXT || s[0] != ' ')
-                cui__draw_text_line(ui, CUI_FONT_MONO, p->size, x, ty, p->colors[toks[k].kind], s, len, true);
-            x += cui__text_width(ui, CUI_FONT_MONO, p->size, s, len, true);
+            /* tabs become four spaces, without hiding text that follows in the same token */
+            int pos = 0;
+            while (pos < len) {
+                if (s[pos] == '\t') {
+                    x += tab_w;
+                    pos++;
+                    continue;
+                }
+                int st = pos;
+                while (pos < len && s[pos] != '\t') pos++;
+                int slen = pos - st;
+                bool all_sp = (toks[k].kind == TK_TEXT);
+                for (int j = st; all_sp && j < pos; j++) if (s[j] != ' ') all_sp = false;
+                if (!all_sp)
+                    cui__draw_text_line(ui, CUI_FONT_MONO, p->size, x, ty, p->colors[toks[k].kind], s + st, slen, true);
+                x += cui__text_width(ui, CUI_FONT_MONO, p->size, s + st, slen, true);
+            }
         }
         /* render any remaining tail past the 256-token buffer so long lines stay visible */
         if (drawn_end < line_len) {
             int pos = drawn_end;
             while (pos < line_len) {
                 if (p->code[i + pos] == '\t') {
-                    x += cui__text_width(ui, CUI_FONT_MONO, p->size, "    ", 4, true);
+                    x += tab_w;
                     pos++;
                     continue;
                 }

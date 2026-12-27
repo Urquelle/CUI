@@ -1068,7 +1068,7 @@ static inline bool cui__markup_tag_open(const char *s, int n, int i) {
 }
 /* Tokenize one line. *in_block carries an open block comment between lines;
  * cui__tokenize_ex / cui__tokenize_lang carry full multi-line lexical state
- * (0 normal, 1 block/markup comment, 2 inside markup tag, 3/4 inside "/' attr). */
+ * (0 normal, 1 block/markup comment, 2 inside markup tag, 3/4 inside "/' attr, 5 CDATA). */
 int cui__tokenize_ex(const cui__lang *L, bool json, const char *s, int n, int *state, cui__tok *out, int cap);
 int cui__tokenize(const cui__lang *L, bool json, const char *s, int n, bool *in_block, cui__tok *out, int cap);
 /* The same, by language name as the code block takes it ("c", "py", "json", "html"...). */
